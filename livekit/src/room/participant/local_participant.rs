@@ -309,14 +309,6 @@ impl LocalParticipant {
         super::update_info(&self.inner, &Participant::Local(self.clone()), info);
     }
 
-    pub(crate) fn set_speaking(&self, speaking: bool) {
-        super::set_speaking(&self.inner, &Participant::Local(self.clone()), speaking);
-    }
-
-    pub(crate) fn set_audio_level(&self, level: f32) {
-        super::set_audio_level(&self.inner, &Participant::Local(self.clone()), level);
-    }
-
     pub(crate) fn set_connection_quality(&self, quality: ConnectionQuality) {
         super::set_connection_quality(&self.inner, &Participant::Local(self.clone()), quality);
     }

@@ -121,8 +121,6 @@ impl Participant {
         pub(crate) fn update_info(self: &Self, info: proto::ParticipantInfo) -> ();
 
         // Internal functions called by the Room when receiving the associated signal messages
-        pub(crate) fn set_speaking(self: &Self, speaking: bool) -> ();
-        pub(crate) fn set_audio_level(self: &Self, level: f32) -> ();
         pub(crate) fn set_connection_quality(self: &Self, quality: ConnectionQuality) -> ();
         pub(crate) fn update_data_encryption_status(self: &Self, is_encrypted: bool) -> ();
     );
@@ -135,6 +133,15 @@ impl Participant {
             && tracks
                 .get(&publication.sid())
                 .is_some_and(|current| current.same_instance(publication))
+    }
+
+    pub(crate) fn set_speaker(&self, speaking: bool, level: f32) {
+        let inner = self.observation_inner();
+        let mut info = inner.info.write();
+        if !inner.info.is_terminal() && (info.speaking != speaking || info.audio_level != level) {
+            info.speaking = speaking;
+            info.audio_level = level;
+        }
     }
 
     fn observation_inner(&self) -> &ParticipantInner {
@@ -315,29 +322,6 @@ pub(super) fn update_info(
         if let Some(cb) = inner.events.permission_changed.lock().as_ref() {
             cb(participant.clone(), new_info.permission.clone());
         }
-    }
-}
-
-pub(super) fn set_speaking(
-    inner: &Arc<ParticipantInner>,
-    _participant: &Participant,
-    speaking: bool,
-) {
-    let mut info = inner.info.write();
-    if !inner.info.is_terminal() {
-        info.speaking = speaking;
-    }
-}
-
-pub(super) fn set_audio_level(
-    inner: &Arc<ParticipantInner>,
-    _participant: &Participant,
-    audio_level: f32,
-) {
-    let mut info = inner.info.write();
-    // Speaker updates repeat levels: an equal value is no change, and wakes no reader.
-    if !inner.info.is_terminal() && info.audio_level != audio_level {
-        info.audio_level = audio_level;
     }
 }
 
@@ -748,10 +732,9 @@ mod observation_tests {
         let callback = received.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
         assert_eq!(callback.metadata, "changed metadata");
         assert_eq!(callback.attributes["key"], "value");
-        participant.set_audio_level(0.75);
-        participant.set_speaking(true);
+        participant.set_speaker(true, 0.75);
         participant.set_connection_quality(ConnectionQuality::Poor);
-        // The update and the three setters are one result for this reader.
+        // The update and the two setters are one result for this reader.
         assert!(changes.next().await);
         let info = participant.info();
         assert_eq!(info.name, "changed name");
@@ -765,6 +748,8 @@ mod observation_tests {
         assert_eq!(info.audio_level, 0.75);
         assert_eq!(info.connection_quality, ConnectionQuality::Poor);
         assert_ne!(initial.name, info.name);
+        participant.set_speaker(true, 0.75);
+        assert!(futures_util::FutureExt::now_or_never(changes.next()).is_none());
 
         let mut room_changes = room.changes();
         assert!(room_changes.next().await);
@@ -903,7 +888,7 @@ mod observation_tests {
         assert!(!changes.next().await);
         let terminal = participant.info();
         participant.update_data_encryption_status(false);
-        participant.set_speaking(false);
+        participant.set_speaker(false, 0.0);
         participant
             .update_info(proto::ParticipantInfo { name: "too late".into(), ..Default::default() });
         assert_eq!(participant.info(), terminal);

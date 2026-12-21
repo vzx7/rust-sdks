@@ -201,6 +201,7 @@ pub enum SessionEvent {
         stream: MediaStream,
         transceiver: RtpTransceiver,
     },
+    StreamStateUpdate(proto::StreamStateUpdate),
     SpeakersChanged {
         speakers: Vec<proto::SpeakerInfo>,
     },
@@ -1698,6 +1699,9 @@ impl SessionInner {
                 let _ = self
                     .emitter
                     .send(SessionEvent::ParticipantUpdate { updates: update.participants });
+            }
+            proto::signal_response::Message::StreamStateUpdate(update) => {
+                let _ = self.emitter.send(SessionEvent::StreamStateUpdate(update));
             }
             proto::signal_response::Message::SpeakersChanged(speaker) => {
                 let _ =

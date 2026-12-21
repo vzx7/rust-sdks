@@ -15,13 +15,9 @@
 //! The ordered event stream of one connection.
 
 use livekit::RoomEvent as CoreRoomEvent;
-use std::{
-    collections::HashMap,
-    sync::{Arc, Weak},
-};
+use std::{collections::HashMap, sync::Arc};
 
 use livekit::prelude::*;
-use parking_lot::Mutex;
 use tokio::sync::{
     mpsc::{self, UnboundedReceiver},
     Semaphore,
@@ -41,14 +37,18 @@ const PENDING_RPC_REQUESTS: usize = 64;
 /// not keep: the foreign wrappers of the remote data tracks, and the incoming RPC requests.
 #[derive(uniffi::Object)]
 pub struct RoomEvents {
-    room: Weak<Room>,
     // ponytail: the core receiver is unbounded, as in the protobuf surface. Bound the core
     // dispatcher if a slow consumer shows in memory profiles.
-    streams: tokio::sync::Mutex<(UnboundedReceiver<CoreRoomEvent>, mpsc::Receiver<RpcRequest>)>,
+    streams: tokio::sync::Mutex<Streams>,
     rpc_requests: mpsc::Sender<RpcRequest>,
     rpc_slots: Arc<Semaphore>,
-    data_tracks: Mutex<HashMap<String, Arc<RemoteDataTrack>>>,
     cancelled: CancellationToken,
+}
+
+struct Streams {
+    core: UnboundedReceiver<CoreRoomEvent>,
+    rpc: mpsc::Receiver<RpcRequest>,
+    data_tracks: HashMap<String, Arc<RemoteDataTrack>>,
 }
 
 type RpcRequest = Arc<RpcInvocation>;
@@ -60,7 +60,7 @@ impl RoomEvents {
         // Polled in place, on the thread of the caller: no task holds an event that a dropped
         // call could lose. The core wakes this reader outside its state locks.
         let mut streams = self.streams.lock().await;
-        let (core, rpc) = &mut *streams;
+        let Streams { core, rpc, data_tracks } = &mut *streams;
         loop {
             tokio::select! {
                 biased;
@@ -69,7 +69,11 @@ impl RoomEvents {
                     return Some(RoomEvent::RpcRequested { invocation });
                 }
                 event = core.recv() => {
-                    if let Some(event) = self.convert(event?) {
+                    if let Some(event) = Self::convert(event?, data_tracks) {
+                        if matches!(event, RoomEvent::Disconnected { .. }) {
+                            // Retire the separate RPC queue and release retained data tracks too.
+                            self.clone().cancel();
+                        }
                         return Some(event);
                     }
                 }
@@ -82,11 +86,15 @@ impl RoomEvents {
     /// With UniFFI 0.31, do not call this from a Swift `onCancel` handler. The call wakes a
     /// pending future, and that can deadlock in the handler.
     pub fn cancel(self: Arc<Self>) {
+        if self.cancelled.is_cancelled() {
+            return;
+        }
         self.cancelled.cancel();
         // Closes the receivers, so the core stops queueing for this stream, and drops what they
         // hold. A parked `next` keeps the lock until it sees the cancel: wait for it off the caller.
         crate::FFI_SERVER.async_runtime.spawn(async move {
-            let (core, rpc) = &mut *self.streams.lock().await;
+            let Streams { core, rpc, data_tracks } = &mut *self.streams.lock().await;
+            data_tracks.clear();
             core.close();
             rpc.close();
             while core.try_recv().is_ok() || rpc.try_recv().is_ok() {}
@@ -101,14 +109,16 @@ impl Drop for RoomEvents {
 }
 
 impl RoomEvents {
-    pub(super) fn new(room: &Arc<Room>, events: UnboundedReceiver<CoreRoomEvent>) -> Arc<Self> {
+    pub(super) fn new(events: UnboundedReceiver<CoreRoomEvent>) -> Arc<Self> {
         let (rpc_requests, rpc) = mpsc::channel(PENDING_RPC_REQUESTS);
         Arc::new(Self {
-            room: Arc::downgrade(room),
-            streams: tokio::sync::Mutex::new((events, rpc)),
+            streams: tokio::sync::Mutex::new(Streams {
+                core: events,
+                rpc,
+                data_tracks: HashMap::new(),
+            }),
             rpc_requests,
             rpc_slots: Arc::new(Semaphore::new(PENDING_RPC_REQUESTS)),
-            data_tracks: Mutex::default(),
             cancelled: CancellationToken::new(),
         })
     }
@@ -122,11 +132,14 @@ impl RoomEvents {
     /// Whether `cancel` closed the core receiver. Waits for a parked `next` to end.
     #[cfg(test)]
     pub(super) async fn is_retired(&self) -> bool {
-        self.streams.lock().await.0.is_closed()
+        self.streams.lock().await.core.is_closed()
     }
 
     /// Converts one core event. Reads no membership: the consumer folds the events.
-    fn convert(&self, event: CoreRoomEvent) -> Option<RoomEvent> {
+    fn convert(
+        event: CoreRoomEvent,
+        data_tracks: &mut HashMap<String, Arc<RemoteDataTrack>>,
+    ) -> Option<RoomEvent> {
         use RoomEvent as Out;
         let remote = |p: RemoteParticipant| Arc::new(Participant::Remote(p));
         let local = |p: LocalParticipant| Arc::new(Participant::Local(p));
@@ -136,9 +149,7 @@ impl RoomEvents {
             CoreRoomEvent::ConnectionStateChanged(state) => Out::ConnectionStateChanged { state },
             CoreRoomEvent::Disconnected { reason } => Out::Disconnected { reason: reason.into() },
             CoreRoomEvent::RoomMetadataChanged { old_metadata, metadata } => {
-                let mut room = self.room.upgrade()?.info();
-                room.metadata = metadata;
-                Out::RoomMetadataChanged { room, old_metadata }
+                Out::RoomMetadataChanged { metadata, old_metadata }
             }
             CoreRoomEvent::RoomUpdated { room } => Out::RoomUpdated { room },
             CoreRoomEvent::Moved { room } => Out::RoomMoved { room },
@@ -160,11 +171,11 @@ impl RoomEvents {
             }
             CoreRoomEvent::DataTrackPublished(track) => {
                 let track = Arc::new(RemoteDataTrack::new(track));
-                self.data_tracks.lock().insert(track.info().sid.to_string(), track.clone());
+                data_tracks.insert(track.info().sid.to_string(), track.clone());
                 Out::DataTrackPublished { identity: track.publisher_identity(), track }
             }
             CoreRoomEvent::DataTrackUnpublished(sid) => {
-                let track = self.data_tracks.lock().remove(&sid.to_string())?;
+                let track = data_tracks.remove(&sid.to_string())?;
                 Out::DataTrackUnpublished {
                     sid: sid.to_string(),
                     identity: track.publisher_identity(),
@@ -221,6 +232,13 @@ impl RoomEvents {
             CoreRoomEvent::ActiveSpeakersChanged { speakers } => Out::ActiveSpeakersChanged {
                 speakers: speakers.into_iter().map(Arc::new).collect(),
             },
+            CoreRoomEvent::TrackStreamStateChanged { participant, publication, state } => {
+                Out::TrackStreamStateChanged {
+                    participant: remote(participant),
+                    publication: Arc::new(TrackPublication::Remote(publication)),
+                    state,
+                }
+            }
             CoreRoomEvent::TrackPublished { publication, participant } => Out::TrackPublished {
                 participant: remote(participant),
                 publication: Arc::new(TrackPublication::Remote(publication)),

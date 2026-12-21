@@ -144,6 +144,8 @@ struct PublicationInfo {
     desired: Option<bool>,
     allowed: Option<bool>,
     publish_options: Option<TrackPublishOptions>,
+    // A signal can precede WebRTC delivery. Consume it once, on attachment.
+    pending_stream_state: Option<StreamState>,
     pub track: Option<Track>,
     pub name: String,
     pub sid: TrackSid,
@@ -188,6 +190,7 @@ pub(super) fn new_inner(
     track: Option<Track>,
 ) -> Arc<TrackPublicationInner> {
     let info = PublicationInfo {
+        pending_stream_state: None,
         desired: None,
         allowed: None,
         publish_options: None,
@@ -265,6 +268,11 @@ pub(super) fn set_track(
         prev_track.on_unmuted(|_| {});
     }
 
+    if let (Some(track), Some(state)) = (&track, info.pending_stream_state) {
+        // Only a newly created remote track can have a pending update. It has no readers yet.
+        info.pending_stream_state = None;
+        track.set_stream_state(state);
+    }
     info.track = track.clone();
 
     if let Some(track) = track.as_ref() {

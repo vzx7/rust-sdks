@@ -53,7 +53,7 @@ use thiserror::Error;
 use tokio::sync::{
     broadcast,
     mpsc::{self, UnboundedReceiver},
-    oneshot, Mutex as AsyncMutex,
+    oneshot,
 };
 use tokio::task::JoinHandle;
 
@@ -202,6 +202,12 @@ pub enum RoomEvent {
     ParticipantPermissionChanged {
         participant: Participant,
         permission: Option<proto::ParticipantPermission>,
+    },
+    /// The SFU paused or resumed a remote track.
+    TrackStreamStateChanged {
+        participant: RemoteParticipant,
+        publication: RemoteTrackPublication,
+        state: StreamState,
     },
     ActiveSpeakersChanged {
         speakers: Vec<Participant>,
@@ -569,7 +575,7 @@ pub(crate) struct RoomSession {
     remote_dt_input: dt::remote::ManagerInput,
     pub(crate) rpc_client: RpcClientManager,
     pub(crate) rpc_server: RpcServerManager,
-    handle: AsyncMutex<Option<Handle>>,
+    handle: Mutex<Option<Handle>>,
     /// Set once the room reaches `Disconnected`, which is final from then on.
     disconnected: AtomicBool,
     /// Set under the remote participant map's write lock before teardown drains it.
@@ -648,14 +654,19 @@ impl CloseOnDrop {
 impl Drop for CloseOnDrop {
     fn drop(&mut self) {
         let Some((inner, restore)) = self.0.take() else { return };
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            log::error!("connect cancelled outside a tokio runtime, cannot close the room");
-            return;
-        };
-        runtime.spawn(async move {
-            let _ = inner.close(DisconnectReason::JoinFailure).await;
+        inner.close_failed_join(restore);
+    }
+}
+
+impl RoomSession {
+    // Restore only after unpublishing, even when the join or its caller is cancelled.
+    fn close_failed_join(self: &Arc<Self>, restore: RestoreOnDrop) -> JoinHandle<()> {
+        self.shutdown(DisconnectReason::JoinFailure);
+        let inner = self.clone();
+        self.runtime.spawn(async move {
+            inner.info.finished().await;
             drop(restore);
-        });
+        })
     }
 }
 
@@ -1018,20 +1029,23 @@ impl Room {
             inner.clone().remote_dt_forward_task(remote_dt_output, close_rx.resubscribe()),
         );
 
-        let room_handle = tokio::spawn(inner.clone().room_task(engine_events, close_rx));
+        // A server disconnect can race the first poll of room_task.
+        {
+            let mut slot = inner.handle.lock();
+            let room_handle = tokio::spawn(inner.clone().room_task(engine_events, close_rx));
 
-        let handle = Handle {
-            room_handle,
-            incoming_stream_task,
-            incoming_forward_task,
-            outgoing_stream_handle,
-            local_dt_task,
-            local_dt_forward_task,
-            remote_dt_task,
-            remote_dt_forward_task,
-            close_tx,
-        };
-        inner.handle.lock().await.replace(handle);
+            *slot = Some(Handle {
+                room_handle,
+                incoming_stream_task,
+                incoming_forward_task,
+                outgoing_stream_handle,
+                local_dt_task,
+                local_dt_forward_task,
+                remote_dt_task,
+                remote_dt_forward_task,
+                close_tx,
+            });
+        }
 
         // A `Room` closes when dropped, so it exists only after this guard: one owner of teardown.
         let close_on_cancel = CloseOnDrop(Some((inner.clone(), restore_on_failure)));
@@ -1039,16 +1053,7 @@ impl Room {
             Self::complete_pre_publish(&inner, publish_tracks, pre_publish_receivers).await;
         let (_, restore_on_failure) = close_on_cancel.disarm();
         if let Err(err) = published {
-            // Spawned so that cancelling `connect` cannot interrupt the cleanup. Restored after
-            // the close, which detaches the tracks it unpublishes.
-            let closed = tokio::spawn(async move {
-                let closed = inner.close(DisconnectReason::JoinFailure).await;
-                drop(restore_on_failure);
-                closed
-            });
-            if let Ok(Err(close_err)) = closed.await {
-                log::warn!("failed to close the room after a failed join: {close_err}");
-            }
+            let _ = inner.close_failed_join(restore_on_failure).await;
             return Err(err);
         }
         restore_on_failure.disarm();
@@ -1091,21 +1096,21 @@ impl Room {
         Ok(())
     }
 
+    /// Closes the room. Returns [`RoomError::AlreadyClosed`] if teardown has started.
+    /// Dropping this future after its first poll cancels only the wait.
     pub async fn close(&self) -> RoomResult<()> {
-        self.inner.close(DisconnectReason::ClientInitiated).await
+        self.close_with_reason(DisconnectReason::ClientInitiated).await
     }
 
+    /// Like [`Room::close`]. The first request to close chooses the reason.
     pub async fn close_with_reason(&self, reason: DisconnectReason) -> RoomResult<()> {
-        self.inner.close(reason).await
+        let task = self.inner.shutdown(reason).ok_or(RoomError::AlreadyClosed)?;
+        task.await.map_err(|error| RoomError::Internal(error.to_string()))
     }
 
-    /// Asks the room to close, and returns at once. The close runs on the runtime of the
-    /// connection. Does nothing after a close. [`Room::closed`] waits for the end.
+    /// Requests teardown on the connection runtime. [`Room::closed`] waits for completion.
     pub fn shutdown(&self) {
-        let inner = self.inner.clone();
-        self.inner.runtime.spawn(async move {
-            let _ = inner.close(DisconnectReason::ClientInitiated).await;
-        });
+        self.inner.shutdown(DisconnectReason::ClientInitiated);
     }
 
     /// Returns when the room ended: after a close, or after the server disconnected it.
@@ -1195,6 +1200,12 @@ impl Room {
     }
 
     pub fn subscribe(&self) -> mpsc::UnboundedReceiver<RoomEvent> {
+        // Register under the same lock as the terminal state transition. A late
+        // subscriber would otherwise wait forever after the last sender was dropped.
+        let info = self.inner.info.read();
+        if info.state == ConnectionState::Disconnected {
+            return mpsc::unbounded_channel().1;
+        }
         self.inner.dispatcher.register()
     }
 
@@ -1420,6 +1431,32 @@ impl RoomSession {
             EngineEvent::RpcAck { request_id } => {
                 self.rpc_client.handle_incoming_rpc_ack(request_id);
             }
+            EngineEvent::StreamStateUpdate(update) => {
+                for stream in update.stream_states {
+                    let (Ok(sid), Ok(track_sid), Ok(state)) = (
+                        stream.participant_sid.try_into(),
+                        stream.track_sid.try_into(),
+                        proto::StreamState::try_from(stream.state),
+                    ) else {
+                        continue;
+                    };
+                    let Some(participant) = self.get_participant_by_sid(&sid) else { continue };
+                    let Some(publication) = participant.get_track_publication(&track_sid) else {
+                        continue;
+                    };
+                    let state = match state {
+                        proto::StreamState::Active => StreamState::Active,
+                        proto::StreamState::Paused => StreamState::Paused,
+                    };
+                    if publication.set_stream_state(state) {
+                        self.dispatcher.dispatch(&RoomEvent::TrackStreamStateChanged {
+                            participant,
+                            publication,
+                            state,
+                        });
+                    }
+                }
+            }
             EngineEvent::SpeakersChanged { speakers } => self.handle_speakers_changed(speakers),
             EngineEvent::ConnectionQuality { updates } => {
                 self.handle_connection_quality_update(updates)
@@ -1496,15 +1533,13 @@ impl RoomSession {
         }
     }
 
-    async fn close(self: &Arc<Self>, reason: DisconnectReason) -> RoomResult<()> {
-        let Some(handle) = self.handle.lock().await.take() else { Err(RoomError::AlreadyClosed)? };
+    fn shutdown(self: &Arc<Self>, reason: DisconnectReason) -> Option<JoinHandle<()>> {
+        // Taking the task handles commits the close. Dropping the join handle only detaches it.
+        let handle = self.handle.lock().take()?;
+        Some(self.runtime.spawn(self.clone().finish_close(handle, reason)))
+    }
 
-        // Release the remote participants before anything below can suspend. `close` takes the
-        // handle, so a caller that bounds it with a timeout and drops the future cannot retry:
-        // a later call returns `AlreadyClosed`. Doing this first means a cancelled close still
-        // unlinks the callback cycles. No second drain is needed after the tasks join: `closing`
-        // rejects later inserts, and each participant's teardown rejects updates that already
-        // hold a clone.
+    async fn finish_close(self: Arc<Self>, handle: Handle, reason: DisconnectReason) {
         self.release_remote_participants();
 
         // remove published tracks
@@ -1529,8 +1564,6 @@ impl RoomSession {
 
         Participant::Local(self.local_participant.clone()).finish_observation();
         self.info.finish(());
-        self.dispatcher.clear();
-        Ok(())
     }
 
     /// Change the connection state and emit an event
@@ -1769,8 +1802,7 @@ impl RoomSession {
                 }
             };
 
-            participant.set_speaking(speaker.active);
-            participant.set_audio_level(speaker.level);
+            participant.set_speaker(speaker.active, speaker.level);
 
             if speaker.active {
                 speakers.push(participant);
@@ -2194,19 +2226,14 @@ impl RoomSession {
             return;
         }
 
-        self.dispatcher.dispatch(&RoomEvent::Disconnected { reason });
+        self.dispatcher.finish(RoomEvent::Disconnected { reason });
         log::info!(
             "Disconnected from room \"{}\" with reason: {:?}",
             self.info.read().name,
             reason
         );
         if reason != DisconnectReason::ClientInitiated {
-            tokio::spawn({
-                let inner = self.clone();
-                async move {
-                    let _ = inner.close(reason).await;
-                }
-            });
+            self.shutdown(reason);
         }
     }
 

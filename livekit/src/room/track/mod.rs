@@ -147,6 +147,16 @@ impl Track {
         self.observation_inner().info.changes()
     }
 
+    pub(super) fn set_stream_state(&self, state: StreamState) -> bool {
+        let inner = self.observation_inner();
+        let mut info = inner.info.write();
+        if inner.info.is_terminal() || info.stream_state == state {
+            return false;
+        }
+        info.stream_state = state;
+        true
+    }
+
     pub(crate) fn same_instance(&self, other: &Self) -> bool {
         std::ptr::eq(self.observation_inner(), other.observation_inner())
     }

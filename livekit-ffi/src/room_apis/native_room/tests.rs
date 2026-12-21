@@ -286,12 +286,35 @@ struct Data {
     participant: Option<Arc<Participant>>,
 }
 
+#[tokio::test]
+async fn metadata_events_need_no_live_room() {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let events = RoomEvents::new(rx);
+    for (old, new) in [("A", "B"), ("B", "A")] {
+        tx.send(CoreRoomEvent::RoomMetadataChanged {
+            old_metadata: old.into(),
+            metadata: new.into(),
+        })
+        .unwrap();
+    }
+    drop(tx);
+    for (old, new) in [("A", "B"), ("B", "A")] {
+        let Some(RoomEvent::RoomMetadataChanged { old_metadata, metadata }) =
+            events.clone().next().await
+        else {
+            panic!("missing metadata")
+        };
+        assert_eq!((old_metadata.as_str(), metadata.as_str()), (old, new));
+    }
+    assert!(events.next().await.is_none());
+}
+
 struct Peer {
     identity: String,
     room: Arc<Room>,
     events: Arc<RoomEvents>,
     /// Membership at connect; its participant and publication handles remain live.
-    remote_participants: Vec<Arc<Participant>>,
+    remote_participants: Vec<ParticipantWithTracks>,
     seen: Vec<RoomEvent>,
 }
 
@@ -305,16 +328,14 @@ impl Peer {
     }
 
     fn join_options(room: &str, identity: &str, options: RoomOptions) -> Self {
-        let RoomConnection { room: connected, events, remote_participants, publications } =
+        let RoomConnection { room: connected, events, remote_participants, local_publications } =
             connect(url(), token(room, identity), options).expect("connect");
 
         assert_eq!(connected.info().state, ConnectionState::Connected);
         assert_eq!(connected.info().name, room);
         assert_eq!(connected.local().identity().as_str(), identity);
         assert!(connected.local().is_local());
-        // Each participant has its entry, the local one included.
-        assert_eq!(publications.len(), remote_participants.len() + 1);
-        assert!(publications.contains_key(connected.local().info().sid.as_str()));
+        assert!(local_publications.is_empty());
         Self {
             identity: identity.to_owned(),
             room: connected,
@@ -385,8 +406,9 @@ impl Peer {
     }
 }
 
-fn remote_identities(participants: &[Arc<Participant>]) -> Vec<String> {
-    let mut identities: Vec<_> = participants.iter().map(|p| p.identity().to_string()).collect();
+fn remote_identities(participants: &[ParticipantWithTracks]) -> Vec<String> {
+    let mut identities: Vec<_> =
+        participants.iter().map(|p| p.participant.identity().to_string()).collect();
     identities.sort_unstable();
     identities
 }
@@ -533,7 +555,7 @@ fn two_rooms_exchange_state_and_data() {
         _ => None,
     });
     assert_eq!(
-        bob.remote_participants[0].attributes(),
+        bob.remote_participants[0].participant.attributes(),
         attributes,
         "retained handles read current core values"
     );
@@ -647,6 +669,7 @@ fn server_disconnect_ends_the_events_and_the_room() {
         _ => None,
     });
     assert_eq!(reason, DisconnectReason::DuplicateIdentity);
+    assert!(first.events.rpc().2.is_cancelled(), "RPCs cannot outlive the terminal event");
     assert!(block_on(first.events.clone().next()).is_none(), "an event after the end");
 
     // The core closes the room without a command.

@@ -83,6 +83,13 @@ fn live(room: &Arc<Room>) -> Result<Arc<Room>, RoomError> {
     }
 }
 
+/// A remote participant and its publications from the same Connected event.
+#[derive(uniffi::Record)]
+pub struct ParticipantWithTracks {
+    pub participant: Arc<Participant>,
+    pub publications: Vec<Arc<TrackPublication>>,
+}
+
 /// What [`connect_room`] returns: the two values of [`Room::connect`], and the membership of
 /// its `Connected` event. The room values and the local participant are getters of `room`.
 #[derive(uniffi::Record)]
@@ -90,11 +97,8 @@ pub struct RoomConnection {
     pub room: Arc<Room>,
     /// Every event of this stream comes after the membership below.
     pub events: Arc<RoomEvents>,
-    pub remote_participants: Vec<Arc<Participant>>,
-    /// The publications of each participant, the local one included, by participant SID. Not by
-    /// identity: two identities that differ in Rust can be one key in Swift, which compares
-    /// strings after Unicode normalization.
-    pub publications: HashMap<String, Vec<Arc<TrackPublication>>>,
+    pub remote_participants: Vec<ParticipantWithTracks>,
+    pub local_publications: Vec<Arc<TrackPublication>>,
 }
 
 /// Connects to a room.
@@ -125,29 +129,27 @@ pub async fn connect_room(
     let Ok(CoreRoomEvent::Connected { participants_with_tracks }) = events.try_recv() else {
         return Err(RoomError::Internal { reason: "the room did not report Connected".into() });
     };
-    let local = room.local_participant();
-    let mut publications = HashMap::from([(
-        local.sid().into(),
-        local
-            .track_publications()
-            .into_values()
-            .map(|p| Arc::new(TrackPublication::Local(p)))
-            .collect(),
-    )]);
-    let mut remote_participants = Vec::new();
-    for (participant, tracks) in participants_with_tracks {
-        publications.insert(
-            participant.sid().into(),
-            tracks.into_iter().map(|p| Arc::new(TrackPublication::Remote(p))).collect(),
-        );
-        remote_participants.push(Arc::new(Participant::Remote(participant)));
-    }
-    let room = Arc::new(room);
+    let local_publications = room
+        .local_participant()
+        .track_publications()
+        .into_values()
+        .map(|p| Arc::new(TrackPublication::Local(p)))
+        .collect();
+    let remote_participants = participants_with_tracks
+        .into_iter()
+        .map(|(participant, tracks)| ParticipantWithTracks {
+            participant: Arc::new(Participant::Remote(participant)),
+            publications: tracks
+                .into_iter()
+                .map(|p| Arc::new(TrackPublication::Remote(p)))
+                .collect(),
+        })
+        .collect();
     Ok(RoomConnection {
-        events: RoomEvents::new(&room, events),
-        room,
+        events: RoomEvents::new(events),
+        room: Arc::new(room),
         remote_participants,
-        publications,
+        local_publications,
     })
 }
 

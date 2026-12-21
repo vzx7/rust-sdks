@@ -345,7 +345,7 @@ pub enum RoomEvent {
         room: RoomInfo,
     },
     RoomMetadataChanged {
-        room: RoomInfo,
+        metadata: String,
         old_metadata: String,
     },
     RoomMoved {
@@ -401,6 +401,11 @@ pub enum RoomEvent {
     /// the newest value is kept.
     ActiveSpeakersChanged {
         speakers: Vec<Arc<Participant>>,
+    },
+    TrackStreamStateChanged {
+        participant: Arc<Participant>,
+        publication: Arc<TrackPublication>,
+        state: StreamState,
     },
     TrackPublished {
         participant: Arc<Participant>,
@@ -488,6 +493,7 @@ impl std::fmt::Debug for RoomEvent {
             Self::EncryptionStateChanged { .. } => "EncryptionStateChanged",
             Self::ConnectionQualityChanged { .. } => "ConnectionQualityChanged",
             Self::ActiveSpeakersChanged { .. } => "ActiveSpeakersChanged",
+            Self::TrackStreamStateChanged { .. } => "TrackStreamStateChanged",
             Self::TrackPublished { .. } => "TrackPublished",
             Self::LocalTrackPublished { .. } => "LocalTrackPublished",
             Self::TrackUnpublished { .. } => "TrackUnpublished",
