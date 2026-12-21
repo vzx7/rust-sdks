@@ -15,19 +15,28 @@
 //! The change signal of one object.
 //!
 //! The values stay under the lock of the object. [`Observed`] is that lock: a write of its
-//! value bumps one signal, and the end of the object raises one flag. A reader waits on the
+//! value bumps one signal, and the signal also carries the end. A reader waits on the
 //! signal with [`Changes`] and then reads the object. There is no copy of the state, no
 //! observer registry, no task and no queue.
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::ops::{Deref, DerefMut};
 use tokio::sync::watch;
 
+// Finishing seals the object under its locks. Readers can only see EOF once the
+// final notification has been published after those locks are released.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Open,
+    Finishing,
+    Ended,
+}
+
 /// The changes of one object, for one reader.
 ///
 /// It carries no value: after [`Changes::next`] returns `true`, read the object. Each reader
 /// has its own position, so readers are independent.
 #[derive(Debug)]
-pub struct Changes(watch::Receiver<bool>);
+pub struct Changes(watch::Receiver<End>);
 
 impl Changes {
     /// Waits for a change that this reader did not see, and returns `true`. Returns `false`
@@ -37,8 +46,11 @@ impl Changes {
     /// change, so a loop also reads the last values. Changes between two calls are one
     /// result. The call starts no task, and a caller can drop it.
     pub async fn next(&mut self) -> bool {
-        if *self.0.borrow() && !self.0.has_changed().unwrap_or(false) {
-            return false;
+        {
+            let state = self.0.borrow();
+            if *state == End::Ended && !state.has_changed() {
+                return false;
+            }
         }
         // The sender lives in the object: a dropped object is an ended one.
         self.0.changed().await.is_ok()
@@ -46,24 +58,24 @@ impl Changes {
 
     #[cfg(test)]
     pub(crate) fn is_ended(&self) -> bool {
-        *self.0.borrow()
+        *self.0.borrow() == End::Ended
     }
 }
 
 /// A core lock that carries the change signal of its object.
 ///
-/// A write that changed the value is a new version of the watch channel, and the value of
-/// the channel says whether the object ended. The wake of a reader always comes after the
+/// A write that changed the value is a new version of the watch channel, and the channel
+/// also marks the end of the object. The wake of a reader always comes after the
 /// unlock: a wake can run a reader inline, and that reader takes the lock. The watch
 /// releases its own lock before it wakes.
 // Getters keep shared parking_lot reads. Only a write that changed the value signals.
 pub(crate) struct Observed<T> {
     value: RwLock<T>,
-    ended: watch::Sender<bool>,
+    ended: watch::Sender<End>,
 }
 impl<T> Observed<T> {
     pub(crate) fn new(value: T) -> Self {
-        Self { value: RwLock::new(value), ended: watch::Sender::new(false) }
+        Self { value: RwLock::new(value), ended: watch::Sender::new(End::Open) }
     }
     pub(crate) fn read(&self) -> RwLockReadGuard<'_, T> {
         self.value.read()
@@ -79,7 +91,7 @@ impl<T> Observed<T> {
     }
 
     pub(crate) fn is_terminal(&self) -> bool {
-        *self.ended.borrow()
+        *self.ended.borrow() != End::Open
     }
 
     /// Ends the object: writes the end under this lock, so no write crosses it, and wakes
@@ -89,29 +101,32 @@ impl<T> Observed<T> {
         let value = self.value.read();
         let mut first = false;
         self.ended.send_if_modified(|ended| {
-            first = !std::mem::replace(ended, true);
+            if *ended == End::Open {
+                *ended = End::Finishing;
+                first = true;
+            }
             false
         });
         drop((value, also_locked));
         if first {
-            announce(&self.ended);
+            self.ended.send_replace(End::Ended);
         }
     }
 
     /// Returns after the end. A caller can drop it and wait again.
     pub(crate) async fn finished(&self) {
-        let _ = self.ended.subscribe().wait_for(|ended| *ended).await;
+        let _ = self.ended.subscribe().wait_for(|ended| *ended == End::Ended).await;
     }
 }
 
-fn announce(ended: &watch::Sender<bool>) {
-    ended.send_if_modified(|_| true);
+fn announce(ended: &watch::Sender<End>) {
+    ended.send_if_modified(|state| *state == End::Open);
 }
 
 pub(crate) struct Write<'a, T> {
     dirty: bool,
     guard: Option<RwLockWriteGuard<'a, T>>,
-    ended: &'a watch::Sender<bool>,
+    ended: &'a watch::Sender<End>,
 }
 impl<T> Deref for Write<'_, T> {
     type Target = T;
@@ -201,6 +216,10 @@ mod tests {
             assert_eq!(poll(changes), Poll::Ready(false), "the end stays");
         }
         assert!(poll(&mut first).is_pending(), "another object ended");
+        let mut last = b.changes();
+        drop(b);
+        assert_eq!(poll(&mut last), Poll::Ready(true), "unread end survives sender drop");
+        assert_eq!(poll(&mut last), Poll::Ready(false));
     }
 
     #[test]
@@ -245,6 +264,7 @@ mod tests {
         let wakes = wake.seen.load(Ordering::SeqCst);
         value.finish(OnDrop(|| {
             assert!(value.is_terminal(), "the end is visible under the lock");
+            assert!(end.as_mut().poll(&mut cx).is_pending(), "EOF before the final wake");
             assert_eq!(wake.seen.load(Ordering::SeqCst), wakes, "the end woke under the lock");
         }));
         assert!(wake.seen.load(Ordering::SeqCst) > wakes);

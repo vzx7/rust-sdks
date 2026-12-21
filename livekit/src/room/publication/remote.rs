@@ -98,6 +98,21 @@ impl RemoteTrackPublication {
         Self { inner, remote: Default::default() }
     }
 
+    pub(crate) fn set_stream_state(&self, state: crate::track::StreamState) -> bool {
+        let mut info = self.inner.info.write();
+        if self.inner.info.is_terminal() {
+            return false;
+        }
+        let Some(track) = info.track.clone() else {
+            if info.pending_stream_state != Some(state) {
+                info.pending_stream_state = Some(state);
+            }
+            return false;
+        };
+        drop(info);
+        track.set_stream_state(state)
+    }
+
     /// This is called by the RemoteParticipant when it successfully subscribe to the track or when
     /// the track is being unsubscribed.
     /// We register the mute events from the track here so we can forward them.

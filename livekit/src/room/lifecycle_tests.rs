@@ -63,6 +63,53 @@ async fn assert_released(probes: &[&dyn Fn() -> bool]) {
     .expect("room, participant, or publication retained after teardown");
 }
 
+#[tokio::test]
+async fn stream_state_follows_the_attached_remote_track() {
+    let (room, mut events) = test_room().await;
+    room.inner.handle_participant_update(vec![remote_info()]);
+    let participant = room.remote_participants().into_values().next().unwrap();
+    let publication = participant.track_publications().into_values().next().unwrap();
+    // This synthetic track has no RTP receiver for E2EE setup. Real encrypted subscriptions
+    // are covered by room_test; retain the production unsubscribe and encryption callbacks.
+    participant.on_track_subscribed(|_, _, _| {});
+    let source = NativeVideoSource::new(VideoResolution { width: 64, height: 64 }, false);
+    let local = LocalVideoTrack::create_video_track("video", RtcVideoSource::Native(source));
+    let track = RemoteVideoTrack::new(publication.sid(), "video".into(), local.rtc_track());
+    let signal = |state: proto::StreamState| {
+        EngineEvent::StreamStateUpdate(proto::StreamStateUpdate {
+            stream_states: vec![proto::StreamStateInfo {
+                participant_sid: participant.sid().to_string(),
+                track_sid: publication.sid().to_string(),
+                state: state as i32,
+            }],
+        })
+    };
+    room.inner.on_engine_event(signal(proto::StreamState::Paused)).await.unwrap();
+    publication.set_track(Some(RemoteTrack::Video(track.clone())));
+    let track = Track::RemoteVideo(track);
+    let mut changes = track.changes();
+    assert!(changes.next().await);
+    assert_eq!(track.values().stream_state, StreamState::Paused);
+    while events.try_recv().is_ok() {}
+    for (wire, expected) in [
+        (proto::StreamState::Active, StreamState::Active),
+        (proto::StreamState::Paused, StreamState::Paused),
+    ] {
+        room.inner.on_engine_event(signal(wire)).await.unwrap();
+        assert_eq!(futures_util::FutureExt::now_or_never(changes.next()), Some(true));
+        assert_eq!(track.values().stream_state, expected);
+        assert!(
+            matches!(events.try_recv(), Ok(RoomEvent::TrackStreamStateChanged { state, .. }) if state == expected)
+        );
+        room.inner.on_engine_event(signal(wire)).await.unwrap();
+        assert!(futures_util::FutureExt::now_or_never(changes.next()).is_none());
+    }
+    publication.set_track(None);
+    room.inner.on_engine_event(signal(proto::StreamState::Active)).await.unwrap();
+    assert_eq!(track.values().stream_state, StreamState::Paused);
+    room.close().await.unwrap();
+}
+
 /// With no background peer events, keeping a receiver undrained must not retain remote state.
 #[tokio::test]
 async fn close_with_undrained_receiver_releases_encrypted_remote() {

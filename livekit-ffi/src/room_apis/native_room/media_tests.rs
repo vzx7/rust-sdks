@@ -97,7 +97,7 @@ fn startup_tracks_are_published_with_the_join() {
     let publisher = Peer::join_tracks(&room, "publisher", options, entries);
 
     // The publication is in the first state, with the track of the handle.
-    let local = &publisher.publications["publisher"];
+    let local = &publisher.local_publications;
     assert_eq!(local.len(), 1);
     let sid = local[0].sid();
     let published = local[0].current_track().expect("published track");
@@ -260,7 +260,12 @@ fn real_room_media_initial_publications_audio_video_and_teardown() {
                 ..options()
             },
         );
-        let remote_publication = receiver.publications["publisher"]
+        let remote_publication = receiver
+            .remote_participants
+            .iter()
+            .find(|peer| peer.participant.identity().as_str() == "publisher")
+            .unwrap()
+            .publications
             .iter()
             .find(|p| p.sid() == sid)
             .expect("initial publication missing")

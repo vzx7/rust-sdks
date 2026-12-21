@@ -27,7 +27,7 @@ where
     T: Clone,
 {
     senders: Arc<Mutex<Vec<mpsc::UnboundedSender<T>>>>,
-    /// Events in commit order, until `flush` sends them. `None` is a `clear` in that order.
+    /// Events in commit order, until `flush` sends them. `None` is the end of the stream.
     pending: Arc<Mutex<VecDeque<Option<T>>>>,
     /// Held by the one thread that sends the pending events.
     draining: Arc<Mutex<()>>,
@@ -96,10 +96,10 @@ where
         }
     }
 
-    /// Ends every channel, after the events that are pending. Another thread can still send
-    /// those events when this returns.
-    pub fn clear(&self) {
-        self.pending.lock().push_back(None);
+    /// Queue the last event and EOF together. A concurrent or reentrant dispatch
+    /// cannot slip between them, even if another thread is draining the queue.
+    pub fn finish(&self, last: T) {
+        self.pending.lock().extend([Some(last), None]);
         self.flush();
     }
 }
@@ -171,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_keeps_an_event_that_another_thread_still_sends() {
+    fn finish_preserves_pending_events_and_excludes_late_ones() {
         let dispatcher = Dispatcher::default();
         let mut events = dispatcher.register();
         let (parked, is_parked) = std::sync::mpsc::sync_channel(1);
@@ -186,11 +186,13 @@ mod tests {
         is_parked.recv().expect("the draining thread is inside the send");
         // This thread finds the drain taken, so its event waits for the other thread.
         dispatcher.dispatch(&2);
-        dispatcher.clear();
+        dispatcher.finish(3);
+        dispatcher.dispatch(&4);
         release.send(()).expect("release the draining thread");
         draining.join().expect("drain");
 
         assert_eq!((events.try_recv(), events.try_recv()), (Ok(1), Ok(2)));
+        assert_eq!(events.try_recv(), Ok(3));
         assert_eq!(events.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
     }
 

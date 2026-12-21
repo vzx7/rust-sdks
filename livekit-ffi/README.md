@@ -162,8 +162,10 @@ See [support/dart/README.md](./support/dart/README.md).
 The typed UniFFI surface exports the core room, its participants, publications and tracks,
 and the media objects that the caller owns. The legacy protobuf and C API does not change.
 
-`connect_room(url, token, options, tracks, cancel)` returns a `RoomConnection`: the room,
-its events, the remote participants, and the publications of each participant by identity.
+`connect_room(url, token, options, tracks, cancel)` returns a `RoomConnection` with the room,
+its events, local publications and remote participants. Each `ParticipantWithTracks`
+pairs a participant with its publications from the same core `Connected` event.
+This record is only needed at join. Consumers can keep the core objects directly.
 The room and its events are the two values of the core `Room::connect`. Every event comes
 after that membership. `tracks` are local tracks that the core publishes during the join.
 No struct of this crate wraps the room.
@@ -240,7 +242,9 @@ protobuf `server::room::FfiRoom` of the C API is a different type and does not c
 - No room exists before the connection. `cancel` ends the wait of `connect_room` at once
   with `Cancelled`. A connection that completes later has no owner, and the core closes it.
 - `shutdown()` asks the room to close and returns at once. `closed()` waits for the end,
-  and the caller sets the limit of that wait. Both are core methods.
+  and the caller sets the limit of that wait. Dropping a polled Rust
+  `close()` leaves teardown running. Use `closed()` to wait again. A repeated
+  `close()` still returns `AlreadyClosed`.
 - A room closes itself when the last handle releases it (`Drop` on the core `Room`).
 - The server can end the room. Then the events end and `closed()` returns.
 
@@ -250,6 +254,9 @@ protobuf `server::room::FfiRoom` of the C API is a different type and does not c
 the end. `cancel()` is synchronous and ends the stream. The queue has no bound, as in the
 core. The consumer starts from the `RoomConnection` and applies each event. A getter reads
 the core on demand, so a value can be newer than the last event.
+`RoomMetadataChanged` carries both metadata strings from that transition.
+`TrackStreamStateChanged` reports when the SFU pauses or resumes an attached
+remote track. Read `track.values().stream_state` on attachment for its initial state.
 
 State has two reads. Membership (participants, publications, active speakers) comes in
 order through the events. The values of one object come from a getter that returns a core
