@@ -26,6 +26,21 @@ pub use livekit::{
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+/// The core `changes()` of each object, as a foreign object.
+pub(crate) trait Observe {
+    fn observe(&self) -> Arc<Changes>;
+}
+macro_rules! observe {
+    ($($object:ty),*) => {$(
+        impl Observe for $object {
+            fn observe(&self) -> Arc<Changes> {
+                Changes::new(self.changes())
+            }
+        }
+    )*};
+}
+observe!(Room, Participant, TrackPublication, Track);
+
 /// The core participant values.
 #[uniffi::remote(Record)]
 pub struct ParticipantInfo {

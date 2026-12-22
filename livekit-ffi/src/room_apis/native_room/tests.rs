@@ -42,7 +42,6 @@ use std::{
 use livekit_token::{AccessToken, VideoGrants};
 
 use super::{
-    core_objects::Observe,
     options::{default_room_options, default_track_publish_options},
     Changes, RoomError, RoomEvent, RoomOptions, RpcError, *,
 };

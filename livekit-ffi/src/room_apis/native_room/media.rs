@@ -78,7 +78,7 @@ impl Local {
 
     async fn publish(
         &self,
-        room: &Arc<Room>,
+        room: Arc<Room>,
         options: TrackPublishOptions,
     ) -> Result<Arc<TrackPublication>, RoomError> {
         let (owned, room) = (self.get()?, live(room)?);
@@ -180,7 +180,7 @@ impl LocalAudioTrack {
         room: Arc<Room>,
         options: TrackPublishOptions,
     ) -> Result<Arc<TrackPublication>, RoomError> {
-        self.0.publish(&room, options).await
+        self.0.publish(room, options).await
     }
     /// Queues PCM on a manual source. Device microphone sources reject manual injection.
     pub async fn capture_frame(&self, frame: AudioFrame) -> Result<(), RoomError> {
@@ -248,7 +248,7 @@ impl LocalVideoTrack {
         room: Arc<Room>,
         options: TrackPublishOptions,
     ) -> Result<Arc<TrackPublication>, RoomError> {
-        self.0.publish(&room, options).await
+        self.0.publish(room, options).await
     }
     /// Converts copied BGRA/NV12 and offers it to the core; false means frame adaptation dropped it.
     pub async fn capture_frame(&self, frame: VideoFrame) -> Result<bool, RoomError> {
@@ -377,7 +377,7 @@ impl PublicationMedia for TrackPublication {
                 channels as i32,
                 NativeAudioStreamOptions { queue_size_frames: Some(capacity as usize) },
             );
-            Ok(Arc::new(AudioFrames(Sink::new(p, Track::RemoteAudio(track), stream))))
+            Ok(Arc::new(AudioFrames(Sink::new(p.clone(), Track::RemoteAudio(track), stream))))
         })
         .await
     }
@@ -395,7 +395,7 @@ impl PublicationMedia for TrackPublication {
                 track.rtc_track(),
                 NativeVideoStreamOptions { queue_size_frames: Some(capacity as usize) },
             );
-            Ok(Arc::new(VideoFrames(Sink::new(p, Track::RemoteVideo(track), stream))))
+            Ok(Arc::new(VideoFrames(Sink::new(p.clone(), Track::RemoteVideo(track), stream))))
         })
         .await
     }
