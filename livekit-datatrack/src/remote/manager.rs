@@ -109,7 +109,9 @@ impl Manager {
                 InputEvent::SfuPublicationUpdates(event) => {
                     self.on_sfu_publication_updates(event).await
                 }
-                InputEvent::SfuSubscriberHandles(event) => self.on_sfu_subscriber_handles(event),
+                InputEvent::SfuSubscriberHandles(event) => {
+                    self.on_sfu_subscriber_handles(event).await
+                }
                 InputEvent::SetPipelineOptions(event) => self.on_set_pipeline_options(event),
                 InputEvent::PacketReceived(bytes) => self.on_packet_received(bytes),
                 InputEvent::ResendSubscriptionUpdates => {
@@ -132,8 +134,12 @@ impl Manager {
         };
         match &mut descriptor.subscription {
             SubscriptionState::None => {
-                let update_event = SfuUpdateSubscription { sid: event.sid, subscribe: true };
-                _ = self.event_out_tx.send(update_event.into()).await;
+                // The SFU reconciles desired state. An immediate subscribe can cancel
+                // an in-flight removal, leaving us waiting for a handle it never sends.
+                if descriptor.retiring_handle.is_none() {
+                    let update_event = SfuUpdateSubscription { sid: event.sid, subscribe: true };
+                    _ = self.event_out_tx.send(update_event.into()).await;
+                }
                 descriptor.subscription = SubscriptionState::Pending {
                     result_txs: vec![event.result_tx],
                     buffer_size: event.options.buffer_size,
@@ -169,6 +175,7 @@ impl Manager {
             let _ = event.resume.send(());
             return;
         }
+        descriptor.retiring_handle = Some(sub_handle);
         descriptor.subscription = SubscriptionState::None;
         self.sub_handles.remove(&sub_handle);
 
@@ -229,6 +236,7 @@ impl Manager {
             publisher_identity: publisher_identity.clone(),
             published_tx,
             subscription: SubscriptionState::None,
+            retiring_handle: None,
             max_partial_frames: Arc::new(AtomicUsize::new(
                 RemoteDataTrackPipelineOptions::default().max_partial_frames(),
             )),
@@ -279,10 +287,11 @@ impl Manager {
         let new_sid = info.sid();
         log::debug!("SID reassigned: {} -> {}", old_sid, new_sid);
 
-        let Some(descriptor) = self.descriptors.remove(&old_sid) else {
+        let Some(mut descriptor) = self.descriptors.remove(&old_sid) else {
             return false;
         };
         *descriptor.info.sid.write().unwrap() = new_sid.clone();
+        descriptor.retiring_handle = None;
 
         match &descriptor.subscription {
             SubscriptionState::None => {}
@@ -322,7 +331,20 @@ impl Manager {
         _ = self.event_out_tx.send(TrackUnpublished { sid }.into()).await;
     }
 
-    fn on_sfu_subscriber_handles(&mut self, event: SfuSubscriberHandles) {
+    async fn on_sfu_subscriber_handles(&mut self, event: SfuSubscriberHandles) {
+        // Each update is a full map. Only absence of the old assignment confirms
+        // removal. Reuse Pending to collect all readers during the round trip.
+        for (sid, descriptor) in &mut self.descriptors {
+            let Some(handle) = descriptor.retiring_handle else { continue };
+            if event.mapping.get(&handle) == Some(sid) {
+                continue;
+            }
+            descriptor.retiring_handle = None;
+            if matches!(descriptor.subscription, SubscriptionState::Pending { .. }) {
+                let update = SfuUpdateSubscription { sid: sid.clone(), subscribe: true };
+                _ = self.event_out_tx.send(update.into()).await;
+            }
+        }
         for (handle, sid) in event.mapping {
             self.register_subscriber_handle(handle, sid);
         }
@@ -333,6 +355,9 @@ impl Manager {
             log::warn!("Unknown track: {}", sid);
             return;
         };
+        if descriptor.retiring_handle.is_some() {
+            return;
+        }
         let (result_txs, buffer_size) = match &mut descriptor.subscription {
             SubscriptionState::None => {
                 // Handle assigned when there is no pending or active subscription is unexpected.
@@ -417,16 +442,14 @@ impl Manager {
             .inspect_err(|err| log::debug!("Cannot send packet to track pipeline: {}", err));
     }
 
-    async fn on_resend_subscription_updates(&self) {
-        let update_events =
-            self.descriptors.iter().filter_map(|(sid, descriptor)| match descriptor.subscription {
-                SubscriptionState::None => None,
-                SubscriptionState::Pending { .. } | SubscriptionState::Active { .. } => {
-                    Some(SfuUpdateSubscription { sid: sid.clone(), subscribe: true })
-                }
-            });
-        for event in update_events {
-            _ = self.event_out_tx.send(event.into()).await;
+    async fn on_resend_subscription_updates(&mut self) {
+        for (sid, descriptor) in &mut self.descriptors {
+            // A full reconnect discards the previous connection's handles.
+            descriptor.retiring_handle = None;
+            if !matches!(descriptor.subscription, SubscriptionState::None) {
+                let event = SfuUpdateSubscription { sid: sid.clone(), subscribe: true };
+                _ = self.event_out_tx.send(event.into()).await;
+            }
         }
     }
 
@@ -468,6 +491,8 @@ struct Descriptor {
     publisher_identity: Arc<str>,
     published_tx: watch::Sender<bool>,
     subscription: SubscriptionState,
+    /// Previous assignment awaiting removal in the SFU subscriber map.
+    retiring_handle: Option<Handle>,
     max_partial_frames: Arc<AtomicUsize>,
 }
 
@@ -721,6 +746,61 @@ mod tests {
         drop(replacement);
         tokio::task::yield_now().await;
         time::timeout(Duration::from_secs(1), manager.shutdown()).await.unwrap();
+    }
+
+    #[test_case(false; "subscriber_handles")]
+    #[test_case(true; "full_reconnect")]
+    #[tokio::test]
+    async fn resubscribe_after_unsubscribe_waits_for_the_sfu(reconnect: bool) {
+        let (mut manager, _input, mut output) =
+            Manager::new(ManagerOptions { decryption_provider: None });
+        let mut info: DataTrackInfo = Faker.fake();
+        info.uses_e2ee = false;
+        let sid = info.sid();
+        manager.handle_track_published("publisher".into(), info).await;
+        expect_event!(output, OutputEvent::TrackPublished);
+        let request = |result_tx| SubscribeRequest {
+            sid: sid.clone(),
+            options: DataTrackSubscribeOptions::default(),
+            result_tx,
+        };
+        let (tx, rx) = oneshot::channel();
+        manager.on_subscribe_request(request(tx)).await;
+        assert!(expect_event!(output, OutputEvent::SfuUpdateSubscription).subscribe);
+        let handle: Handle = Faker.fake();
+        manager.register_subscriber_handle(handle, sid.clone());
+        drop(rx.await.unwrap().unwrap());
+        let Some(InputEvent::UnsubscribeRequest(stop)) =
+            time::timeout(Duration::from_secs(1), manager.event_in_rx.recv()).await.unwrap()
+        else {
+            panic!("missing unsubscribe request")
+        };
+        manager.on_unsubscribe_request(stop).await;
+        assert!(!expect_event!(output, OutputEvent::SfuUpdateSubscription).subscribe);
+
+        // A second subscribe sent now can cancel removal at the SFU, which then
+        // sends no new handle. An unrelated update can still contain the old handle.
+        let (tx, mut rx) = oneshot::channel();
+        manager.on_subscribe_request(request(tx)).await;
+        assert!(output.0.as_ref().is_empty());
+        manager
+            .on_sfu_subscriber_handles(SfuSubscriberHandles {
+                mapping: HashMap::from([(handle, sid.clone())]),
+            })
+            .await;
+        assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        if reconnect {
+            manager.on_resend_subscription_updates().await;
+        } else {
+            manager
+                .on_sfu_subscriber_handles(SfuSubscriberHandles { mapping: HashMap::new() })
+                .await;
+        }
+        assert!(expect_event!(output, OutputEvent::SfuUpdateSubscription).subscribe);
+        manager.register_subscriber_handle(handle, sid);
+        let replacement = rx.await.unwrap().unwrap();
+        assert!(!replacement.is_closed());
+        manager.shutdown().await;
     }
 
     #[tokio::test]
