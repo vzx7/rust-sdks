@@ -114,7 +114,7 @@ use livekit::prelude::{ParticipantIdentity, ParticipantSid, TrackSid};
 #[cfg(feature = "room-apis")]
 use livekit_common::ClientCapability;
 #[cfg(feature = "room-apis")]
-use room_apis::native_room::{core_objects::*, *};
+use room_apis::native_room::*;
 // Types that the room commands of `core_objects.udl` name.
 #[cfg(feature = "room-apis")]
 use {

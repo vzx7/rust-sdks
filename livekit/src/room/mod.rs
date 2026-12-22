@@ -426,15 +426,23 @@ impl From<RoomSdkOptions> for SignalSdkOptions {
 #[derive(Debug, Clone)]
 pub struct RoomDataStreamOptions {
     max_payload_byte_length: Option<usize>,
+    raw_packet_events: bool,
 }
 
 impl Default for RoomDataStreamOptions {
     fn default() -> Self {
-        Self { max_payload_byte_length: None }
+        Self { max_payload_byte_length: None, raw_packet_events: true }
     }
 }
 
 impl RoomDataStreamOptions {
+    /// Omit legacy header, chunk and trailer events for all receivers of this room.
+    /// Byte and text stream readers still receive the complete streams.
+    pub fn without_raw_packet_events(mut self) -> Self {
+        self.raw_packet_events = false;
+        self
+    }
+
     /// Returns the configured override; None selects the receiver default.
     pub fn max_payload_byte_length(&self) -> Option<usize> {
         self.max_payload_byte_length
@@ -571,6 +579,7 @@ pub(crate) struct RoomSession {
     local_participant: LocalParticipant,
     remote_participants: RwLock<HashMap<ParticipantIdentity, RemoteParticipant>>,
     e2ee_manager: E2eeManager,
+    raw_packet_events: bool,
     incoming_data_stream_input: ds::incoming::ManagerInput,
     pub(crate) outgoing_stream_manager: ds::outgoing::Manager,
     local_dt_input: dt::local::ManagerInput,
@@ -863,6 +872,7 @@ impl Room {
             local_participant,
             dispatcher: dispatcher.clone(),
             e2ee_manager: e2ee_manager.clone(),
+            raw_packet_events: options.data_stream.raw_packet_events,
             incoming_data_stream_input,
             outgoing_stream_manager,
             local_dt_input,
@@ -1543,27 +1553,25 @@ impl RoomSession {
                 continue;
             }
 
-            // The remote participant sid could have changed (due to a new initial connection)
-            if let Some(remote_participant) =
-                self.get_participant_by_identity(&participant_identity)
-            {
-                if !remote_participant.matches_sid(&participant_sid) {
-                    // Same identity but different sid, disconnect, remove the old participant
-                    self.clone().handle_participant_disconnect(remote_participant);
+            let disconnected = pi.state() == proto::participant_info::State::Disconnected;
+            let remote = match self.get_participant_by_identity(&participant_identity) {
+                Some(peer) if !peer.matches_sid(&participant_sid) => {
+                    // A late disconnect for the previous session must not evict its replacement.
+                    if disconnected {
+                        continue;
+                    }
+                    self.clone().handle_participant_disconnect(peer);
+                    None
                 }
-            }
-
-            let remote_participant = self.get_participant_by_sid(&participant_sid);
-            if pi.state == proto::participant_info::State::Disconnected as i32 {
-                if let Some(remote_participant) = remote_participant {
-                    // need to update to get the correct disconnect reason
-                    remote_participant.update_info(pi);
-                    self.clone().handle_participant_disconnect(remote_participant)
-                } else {
-                    // Ignore, just received the ParticipantInfo but the participant is already
-                    // disconnected
+                Some(peer) => Some(peer),
+                None => self.get_participant_by_sid(&participant_sid),
+            };
+            if disconnected {
+                if let Some(peer) = remote {
+                    peer.update_info(pi); // Preserve the disconnect reason.
+                    self.clone().handle_participant_disconnect(peer);
                 }
-            } else if let Some(remote_participant) = remote_participant {
+            } else if let Some(remote_participant) = remote {
                 let already_active = remote_participant.state() == ParticipantState::Active;
                 remote_participant.update_info(pi);
                 if !already_active && remote_participant.state() == ParticipantState::Active {
@@ -2227,7 +2235,7 @@ impl RoomSession {
 
         // Back-compat raw-header event (non-internal topics only). The header topic alone
         // determines internal-ness, so it's gated here without consulting the actor.
-        if !is_internal_topic(&header.topic) {
+        if self.raw_packet_events && !is_internal_topic(&header.topic) {
             let event = RoomEvent::StreamHeaderReceived {
                 header: header.clone(),
                 participant_identity: participant_identity.clone(),
@@ -2663,12 +2671,12 @@ async fn incoming_data_stream_task(
                 // Chunk/trailer packets carry no topic of their own, so the manager reports the
                 // topic of the stream they belong to for the internal check below.
                 ds::incoming::OutputEvent::ChunkReceived(ds::incoming::ChunkReceived { chunk, participant_identity, topic }) => {
-                    if !topic.as_deref().is_some_and(is_internal_topic) {
+                    if session.raw_packet_events && !topic.as_deref().is_some_and(is_internal_topic) {
                         dispatcher.dispatch(RoomEvent::StreamChunkReceived { chunk: chunk.into(), participant_identity: participant_identity.into() });
                     }
                 }
                 ds::incoming::OutputEvent::TrailerReceived(ds::incoming::TrailerReceived { trailer, participant_identity, topic }) => {
-                    if !topic.as_deref().is_some_and(is_internal_topic) {
+                    if session.raw_packet_events && !topic.as_deref().is_some_and(is_internal_topic) {
                         dispatcher.dispatch(RoomEvent::StreamTrailerReceived { trailer: trailer.into(), participant_identity: participant_identity.into() });
                     }
                 }

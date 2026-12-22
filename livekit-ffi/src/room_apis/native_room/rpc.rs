@@ -151,7 +151,7 @@ pub(crate) trait RoomRpc {
 
 impl RoomRpc for Room {
     async fn perform_rpc(self: Arc<Self>, data: PerformRpcData) -> Result<String, RpcError> {
-        let room = live(&self).map_err(rpc_room_error)?;
+        let room = live(self).map_err(rpc_room_error)?;
         super::on_runtime(async move { room.local_participant().perform_rpc(data).await })
             .await
             .map_err(Into::into)
@@ -162,7 +162,7 @@ impl RoomRpc for Room {
         method: String,
         events: Arc<RoomEvents>,
     ) -> Result<(), RoomError> {
-        let room = live(&self)?;
+        let room = live(self)?;
         let weak = Arc::downgrade(&room);
         let (requests, slots, ended) = events.rpc();
         let gone = || CoreRpcError::built_in(RpcErrorCode::RecipientDisconnected, None);
@@ -210,7 +210,7 @@ impl RoomRpc for Room {
     }
 
     async fn unregister_rpc_method(self: Arc<Self>, method: String) -> Result<(), RoomError> {
-        let room = live(&self)?;
+        let room = live(self)?;
         super::on_runtime(async move {
             room.local_participant().unregister_rpc_method(method);
             Ok(())

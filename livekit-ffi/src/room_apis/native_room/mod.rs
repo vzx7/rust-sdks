@@ -31,8 +31,7 @@ use std::{collections::HashMap, future::Future, sync::Arc};
 
 use livekit::prelude::*;
 
-pub(crate) mod core_objects;
-pub use core_objects::{Participant, Room, Track, TrackPublication};
+pub use livekit::{participant::Participant, publication::TrackPublication, track::Track, Room};
 mod observation;
 pub use observation::*;
 mod controls;
@@ -76,10 +75,10 @@ where
 }
 
 /// The room for a command, or [`RoomError::Closed`] after the room ended.
-fn live(room: &Arc<Room>) -> Result<Arc<Room>, RoomError> {
+fn live(room: Arc<Room>) -> Result<Arc<Room>, RoomError> {
     match room.connection_state() {
         ConnectionState::Disconnected => Err(RoomError::Closed),
-        _ => Ok(room.clone()),
+        _ => Ok(room),
     }
 }
 
@@ -157,9 +156,6 @@ pub async fn connect_room(
 pub(crate) trait RoomCommands {
     /// The local participant. It stays valid after the room closed.
     fn local(&self) -> Arc<Participant>;
-    /// Returns when the room ended: after `shutdown`, or after the server closed it. The
-    /// caller sets the limit of this wait: it can drop the future and call again.
-    async fn closed(self: Arc<Self>);
     /// Sends a data packet to the room.
     async fn publish_data(self: Arc<Self>, packet: DataPacket) -> Result<(), RoomError>;
     /// Sets the metadata of the local participant.
@@ -171,6 +167,12 @@ pub(crate) trait RoomCommands {
         self: Arc<Self>,
         attributes: HashMap<String, String>,
     ) -> Result<(), RoomError>;
+    /// Unpublishes a local publication. The core removes this instance only, so a publication
+    /// that replaced it stays.
+    async fn unpublish(
+        self: Arc<Self>,
+        publication: Arc<TrackPublication>,
+    ) -> Result<(), RoomError>;
 }
 
 impl RoomCommands for Room {
@@ -178,23 +180,18 @@ impl RoomCommands for Room {
         Arc::new(Participant::Local(self.local_participant()))
     }
 
-    async fn closed(self: Arc<Self>) {
-        // Polled in place: the core wakes this wait outside its locks.
-        Room::closed(&self).await
-    }
-
     async fn publish_data(self: Arc<Self>, packet: DataPacket) -> Result<(), RoomError> {
-        let room = live(&self)?;
+        let room = live(self)?;
         on_runtime(async move { Ok(room.local_participant().publish_data(packet).await?) }).await
     }
 
     async fn set_metadata(self: Arc<Self>, metadata: String) -> Result<(), RoomError> {
-        let room = live(&self)?;
+        let room = live(self)?;
         on_runtime(async move { Ok(room.local_participant().set_metadata(metadata).await?) }).await
     }
 
     async fn set_name(self: Arc<Self>, name: String) -> Result<(), RoomError> {
-        let room = live(&self)?;
+        let room = live(self)?;
         on_runtime(async move { Ok(room.local_participant().set_name(name).await?) }).await
     }
 
@@ -202,8 +199,22 @@ impl RoomCommands for Room {
         self: Arc<Self>,
         attributes: HashMap<String, String>,
     ) -> Result<(), RoomError> {
-        let room = live(&self)?;
+        let room = live(self)?;
         on_runtime(async move { Ok(room.local_participant().set_attributes(attributes).await?) })
             .await
+    }
+
+    async fn unpublish(
+        self: Arc<Self>,
+        publication: Arc<TrackPublication>,
+    ) -> Result<(), RoomError> {
+        on_runtime(async move {
+            let room = live(self)?;
+            let TrackPublication::Local(value) = publication.as_ref() else {
+                return Err(invalid("only local publications can be unpublished"));
+            };
+            Ok(room.local_participant().unpublish_publication(value).await.map(|_| ())?)
+        })
+        .await
     }
 }

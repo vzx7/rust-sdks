@@ -60,7 +60,7 @@ impl RoomControls for Room {
         digit: String,
         destination_identities: Vec<String>,
     ) -> Result<(), RoomError> {
-        let room = live(&self)?;
+        let room = live(self)?;
         super::on_runtime(async move {
             room.local_participant()
                 .publish_dtmf(livekit::SipDTMF {
@@ -82,7 +82,7 @@ impl RoomControls for Room {
         all_participants_allowed: bool,
         permissions: Vec<ParticipantTrackPermission>,
     ) -> Result<(), RoomError> {
-        let room = live(&self)?;
+        let room = live(self)?;
         super::on_runtime(async move {
             room.local_participant()
                 .set_track_subscription_permissions(all_participants_allowed, permissions)

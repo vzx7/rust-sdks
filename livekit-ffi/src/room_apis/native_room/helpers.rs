@@ -91,7 +91,7 @@ impl RoomStreams for Room {
         text: String,
         options: StreamTextOptions,
     ) -> Result<TextStreamInfo, DataStreamError> {
-        let room = live(&self).map_err(stream_room_error)?;
+        let room = live(self).map_err(stream_room_error)?;
         super::on_runtime(async move {
             Ok(room.local_participant().send_text(&text, options.into()).await?.into())
         })
@@ -103,7 +103,7 @@ impl RoomStreams for Room {
         data: Vec<u8>,
         options: StreamByteOptions,
     ) -> Result<ByteStreamInfo, DataStreamError> {
-        let room = live(&self).map_err(stream_room_error)?;
+        let room = live(self).map_err(stream_room_error)?;
         super::on_runtime(async move {
             Ok(room.local_participant().send_bytes(Bytes::from(data), options.into()).await?.into())
         })
@@ -115,7 +115,7 @@ impl RoomStreams for Room {
         path: String,
         options: StreamByteOptions,
     ) -> Result<ByteStreamInfo, DataStreamError> {
-        let room = live(&self).map_err(stream_room_error)?;
+        let room = live(self).map_err(stream_room_error)?;
         super::on_runtime(async move {
             Ok(room.local_participant().send_file(path, options.into()).await?.into())
         })
@@ -126,7 +126,7 @@ impl RoomStreams for Room {
         self: Arc<Self>,
         options: StreamTextOptions,
     ) -> Result<Arc<TextStreamWriter>, DataStreamError> {
-        let room = live(&self).map_err(stream_room_error)?;
+        let room = live(self).map_err(stream_room_error)?;
         super::on_runtime(async move {
             Ok(Arc::new(TextStreamWriter(
                 room.local_participant().stream_text(options.into()).await?,
@@ -139,7 +139,7 @@ impl RoomStreams for Room {
         self: Arc<Self>,
         options: StreamByteOptions,
     ) -> Result<Arc<ByteStreamWriter>, DataStreamError> {
-        let room = live(&self).map_err(stream_room_error)?;
+        let room = live(self).map_err(stream_room_error)?;
         super::on_runtime(async move {
             Ok(Arc::new(ByteStreamWriter(
                 room.local_participant().stream_bytes(options.into()).await?,
@@ -159,7 +159,7 @@ impl RoomStreams for Room {
                 PublishError::Internal(uniffi::deps::anyhow::Error::msg(other.to_string()).into())
             }
         };
-        let room = live(&self).map_err(room_error)?;
+        let room = live(self).map_err(room_error)?;
         super::on_runtime(async move {
             room.local_participant()
                 .publish_data_track(options)
@@ -174,7 +174,7 @@ impl RoomStreams for Room {
         id: DataTrackSchemaId,
         definition: String,
     ) -> Result<(), RoomError> {
-        let room = live(&self)?;
+        let room = live(self)?;
         super::on_runtime(async move {
             Ok(room.local_participant().define_schema(id.into(), definition).await?)
         })
@@ -186,7 +186,7 @@ impl RoomStreams for Room {
         id: DataTrackSchemaId,
         participant: String,
     ) -> Result<String, RoomError> {
-        let room = live(&self)?;
+        let room = live(self)?;
         super::on_runtime(async move {
             Ok(room.local_participant().get_schema(id.into(), participant.into()).await?)
         })

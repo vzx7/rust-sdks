@@ -252,8 +252,10 @@ async fn speaker_deltas_publish_complete_ordered_membership() {
         room.inner.handle_speakers_changed(delta);
     }
     // A replacement with the same identity does not inherit the old speaker.
+    let mut stale = peer.clone();
+    stale.state = proto::participant_info::State::Disconnected as i32;
     peer.sid = "PA_new".into();
-    room.inner.handle_participant_update(vec![peer]);
+    room.inner.handle_participant_update(vec![peer, stale]);
     room.inner.handle_speakers_changed(vec![speaker("invalid", 0.5), speaker("PA_unknown", 1.0)]);
     room.inner.handle_speakers_changed(vec![speaker(&local, f32::NAN), speaker("PA_new", 0.2)]);
     assert_eq!(room.local_participant().audio_level(), 0.0);

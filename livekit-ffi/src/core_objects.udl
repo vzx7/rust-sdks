@@ -78,7 +78,7 @@ interface Room {
     /// This is the core method: no trait of this crate adapts it.
     void shutdown();
     /// Returns when the room ended: after `shutdown`, or after the server closed it.
-    [Async, Self=ByArc]
+    [Async]
     void closed();
     [Async, Self=ByArc, Throws=RoomError]
     void publish_data(DataPacket packet);

@@ -210,7 +210,8 @@ pub fn default_room_options() -> RoomOptions {
 
 /// Resolves an override using the same target-width rule and fallback as core's stream receiver.
 fn stream_options(value: Option<u64>) -> Result<livekit::RoomDataStreamOptions, RoomError> {
-    let mut options = livekit::RoomDataStreamOptions::default();
+    // Typed clients consume readers. The legacy packet events would queue the payload twice.
+    let mut options = livekit::RoomDataStreamOptions::default().without_raw_packet_events();
     if let Some(value) = value {
         options = options.with_max_payload_byte_length(usize::try_from(value).map_err(|_| {
             RoomError::InvalidState { reason: "stream limit exceeds target address space".into() }

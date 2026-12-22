@@ -14,7 +14,7 @@
 
 //! Commands of one publication. Each acts on the object that the caller holds, so a command
 //! cannot reach a publication that replaced it.
-use super::{live, on_runtime, Room, RoomError, VideoQuality};
+use super::{on_runtime, RoomError, VideoQuality};
 use livekit::prelude::*;
 use std::sync::Arc;
 
@@ -22,9 +22,9 @@ use std::sync::Arc;
 ///
 /// The core ignores a command after the end of a publication. This check turns that into an
 /// error. The core guard still covers a publication that ends after this check.
-fn remote(publication: &TrackPublication) -> Result<RemoteTrackPublication, RoomError> {
+fn remote(publication: &TrackPublication) -> Result<&RemoteTrackPublication, RoomError> {
     match published(publication)? {
-        TrackPublication::Remote(value) => Ok(value.clone()),
+        TrackPublication::Remote(value) => Ok(value),
         TrackPublication::Local(_) => Err(invalid("operation requires a remote publication")),
     }
 }
@@ -36,7 +36,7 @@ fn published(publication: &TrackPublication) -> Result<&TrackPublication, RoomEr
     }
 }
 
-fn video(publication: &TrackPublication) -> Result<RemoteTrackPublication, RoomError> {
+fn video(publication: &TrackPublication) -> Result<&RemoteTrackPublication, RoomError> {
     let value = remote(publication)?;
     match value.kind() {
         TrackKind::Video => Ok(value),
@@ -103,32 +103,6 @@ impl PublicationCommands for TrackPublication {
     ) -> Result<(), RoomError> {
         on_runtime(async move {
             Ok(video(&self)?.update_video_dimensions(TrackDimension(width, height)))
-        })
-        .await
-    }
-}
-
-/// `core_objects.udl` exports this on [`Room`].
-pub(crate) trait RoomPublications {
-    /// Unpublishes a local publication. The core removes this instance only, so a publication
-    /// that replaced it stays.
-    async fn unpublish(
-        self: Arc<Self>,
-        publication: Arc<TrackPublication>,
-    ) -> Result<(), RoomError>;
-}
-
-impl RoomPublications for Room {
-    async fn unpublish(
-        self: Arc<Self>,
-        publication: Arc<TrackPublication>,
-    ) -> Result<(), RoomError> {
-        on_runtime(async move {
-            let room = live(&self)?;
-            let TrackPublication::Local(value) = publication.as_ref() else {
-                return Err(invalid("only local publications can be unpublished"));
-            };
-            Ok(room.local_participant().unpublish_publication(value).await.map(|_| ())?)
         })
         .await
     }
