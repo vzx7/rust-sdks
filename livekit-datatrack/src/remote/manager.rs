@@ -151,18 +151,28 @@ impl Manager {
     }
 
     async fn on_unsubscribe_request(&mut self, event: UnsubscribeRequest) {
-        let Some(descriptor) = self.descriptors.get_mut(&event.sid) else {
+        let sid = event.info.sid();
+        let Some(descriptor) = self.descriptors.get_mut(&sid) else {
+            return;
+        };
+        if !Arc::ptr_eq(&event.info, &descriptor.info) {
             return;
         };
 
-        let SubscriptionState::Active { sub_handle, .. } = descriptor.subscription else {
-            log::warn!("Unexpected state");
+        let SubscriptionState::Active { sub_handle, ref frame_tx, .. } = descriptor.subscription
+        else {
             return;
         };
+        // Only the manager creates readers. A subscribe may have won the race
+        // between the pipeline seeing zero receivers and this command arriving.
+        if frame_tx.receiver_count() != 0 {
+            let _ = event.resume.send(());
+            return;
+        }
         descriptor.subscription = SubscriptionState::None;
         self.sub_handles.remove(&sub_handle);
 
-        let event = SfuUpdateSubscription { sid: event.sid, subscribe: false };
+        let event = SfuUpdateSubscription { sid, subscribe: false };
         _ = self.event_out_tx.send(event.into()).await;
     }
 
@@ -422,6 +432,8 @@ impl Manager {
 
     /// Performs cleanup before the task ends.
     async fn shutdown(self) {
+        // Release queued requests and blocked senders before joining the pipelines.
+        drop(self.event_in_rx);
         for (_, descriptor) in self.descriptors {
             _ = descriptor.published_tx.send(false);
             match descriptor.subscription {
@@ -501,9 +513,11 @@ impl TrackTask {
                     is_published = *self.published_rx.borrow();
                 },
                 _ = self.frame_tx.closed() => {
-                    let event = UnsubscribeRequest { sid: self.info.sid() };
-                    _ = self.event_in_tx.send(event.into()).await;
-                    break;  // No more subscribers
+                    let (resume, resumed) = oneshot::channel();
+                    let event = UnsubscribeRequest { info: self.info.clone(), resume };
+                    if self.event_in_tx.send(event.into()).await.is_err() || resumed.await.is_err() {
+                        break;
+                    }
                 },
                 Some(packet) = self.packet_rx.recv() => {
                     self.receive(packet);
@@ -648,7 +662,7 @@ mod tests {
                 let InputEvent::UnsubscribeRequest(event) = event else {
                     panic!("Unexpected event type");
                 };
-                assert_eq!(event.sid, sid);
+                assert_eq!(event.info.sid(), sid);
                 return;
             }
             panic!("Did not receive unsubscribe");
@@ -658,6 +672,55 @@ mod tests {
                 .await
                 .unwrap();
         joined.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_queued_unsubscribe_cannot_end_a_replacement_reader() {
+        let (mut manager, _input, _output) =
+            Manager::new(ManagerOptions { decryption_provider: None });
+        let mut info: DataTrackInfo = Faker.fake();
+        info.uses_e2ee = false;
+        let sid = info.sid();
+        manager
+            .on_sfu_publication_updates(SfuPublicationUpdates {
+                updates: HashMap::from([("publisher".into(), vec![info])]),
+            })
+            .await;
+        let request = |result_tx| SubscribeRequest {
+            sid: sid.clone(),
+            options: DataTrackSubscribeOptions::default(),
+            result_tx,
+        };
+        let (tx, rx) = oneshot::channel();
+        manager.on_subscribe_request(request(tx)).await;
+        let handle: Handle = Faker.fake();
+        manager.register_subscriber_handle(handle, sid.clone());
+        drop(rx.await.unwrap().unwrap());
+
+        // The last reader has gone. A new subscribe reaches the manager before
+        // it processes the pipeline's request to stop.
+        let Some(InputEvent::UnsubscribeRequest(stop)) =
+            time::timeout(Duration::from_secs(1), manager.event_in_rx.recv()).await.unwrap()
+        else {
+            panic!("missing unsubscribe request")
+        };
+        let (tx, rx) = oneshot::channel();
+        manager.on_subscribe_request(request(tx)).await;
+        let replacement = rx.await.unwrap().unwrap();
+        // The SFU can also reassign the SID while the stop is in the queue.
+        let moved = DataTrackInfo {
+            sid: RwLock::new(Faker.fake()).into(),
+            ..(*manager.descriptors[&sid].info).clone()
+        };
+        assert!(manager.handle_sid_reassigned("publisher", &moved).await);
+        manager.on_unsubscribe_request(stop).await;
+        assert_eq!(manager.sub_handles.get(&handle), Some(&moved.sid()));
+        assert!(!replacement.is_closed());
+
+        // A second idle notification can race shutdown on a single-thread runtime.
+        drop(replacement);
+        tokio::task::yield_now().await;
+        time::timeout(Duration::from_secs(1), manager.shutdown()).await.unwrap();
     }
 
     #[tokio::test]
