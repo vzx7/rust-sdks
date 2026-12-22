@@ -209,6 +209,7 @@ pub enum RoomEvent {
         publication: RemoteTrackPublication,
         state: StreamState,
     },
+    /// All current speakers in ascending level order. Their handles read live values.
     ActiveSpeakersChanged {
         speakers: Vec<Participant>,
     },
@@ -1635,7 +1636,7 @@ impl RoomSession {
             if let Some(remote_participant) =
                 self.get_participant_by_identity(&participant_identity)
             {
-                if remote_participant.sid() != participant_sid {
+                if !remote_participant.matches_sid(&participant_sid) {
                     // Same identity but different sid, disconnect, remove the old participant
                     self.clone().handle_participant_disconnect(remote_participant);
                 }
@@ -1788,29 +1789,27 @@ impl RoomSession {
     /// Active speakers changed
     /// Update the participants & sort the speakers by audio_level
     fn handle_speakers_changed(&self, speakers_info: Vec<proto::SpeakerInfo>) {
-        let mut speakers = Vec::new();
-
+        let local_sid = self.local_participant.sid();
         for speaker in speakers_info {
-            let sid: ParticipantSid = speaker.sid.try_into().unwrap();
-            let participant = {
-                if sid == self.local_participant.sid() {
-                    Participant::Local(self.local_participant.clone())
-                } else if let Some(participant) = self.get_participant_by_sid(&sid) {
-                    Participant::Remote(participant)
-                } else {
-                    continue;
-                }
+            let Ok(sid) = ParticipantSid::try_from(speaker.sid) else { continue };
+            let participant = if sid == local_sid {
+                Participant::Local(self.local_participant.clone())
+            } else if let Some(remote) = self.get_participant_by_sid(&sid) {
+                Participant::Remote(remote)
+            } else {
+                continue;
             };
-
-            participant.set_speaker(speaker.active, speaker.level);
-
-            if speaker.active {
-                speakers.push(participant);
-            }
+            let level = if speaker.level.is_finite() { speaker.level } else { 0.0 };
+            participant.set_speaker(speaker.active, level);
         }
 
-        speakers.sort_by(|a, b| a.audio_level().partial_cmp(&b.audio_level()).unwrap());
-
+        // The SFU sends deltas. A missing participant may still be speaking.
+        let mut active = participant::active_speakers(
+            &self.local_participant,
+            self.remote_participants.read().values(),
+        );
+        active.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let speakers = active.into_iter().map(|(_, p)| p).collect();
         self.dispatcher.dispatch(&RoomEvent::ActiveSpeakersChanged { speakers });
     }
 
@@ -1999,15 +1998,14 @@ impl RoomSession {
         if self.info.is_terminal() {
             return;
         }
-        let old_metadata = std::mem::replace(&mut info.metadata, room.metadata.clone());
-        let mut updated = false;
-        let metadata_changed = old_metadata != room.metadata;
-        if metadata_changed {
-            updated = true;
-        }
+        let old_metadata = (info.metadata != room.metadata)
+            .then(|| std::mem::replace(&mut info.metadata, room.metadata));
+        let mut updated = old_metadata.is_some();
         let sid_to_resolve = if !room.sid.is_empty() {
             let sid = room.sid.try_into().ok();
-            info.sid = sid.clone();
+            if info.sid != sid {
+                info.sid = sid.clone();
+            }
             sid
         } else {
             None
@@ -2040,17 +2038,18 @@ impl RoomSession {
             updated = true;
             info.active_recording = room.active_recording;
         }
-        info.creation_time = room.creation_time_ms;
-        let current = info.clone();
+        if info.creation_time != room.creation_time_ms {
+            info.creation_time = room.creation_time_ms;
+        }
         // The events take their place under the lock, and the sends come after the unlock.
-        if metadata_changed {
+        if let Some(old_metadata) = old_metadata {
             self.dispatcher.enqueue(RoomEvent::RoomMetadataChanged {
                 old_metadata,
-                metadata: current.metadata.clone(),
+                metadata: info.metadata.clone(),
             });
         }
         if updated {
-            self.dispatcher.enqueue(RoomEvent::RoomUpdated { room: current });
+            self.dispatcher.enqueue(RoomEvent::RoomUpdated { room: info.clone() });
         }
         drop(info);
         self.dispatcher.flush();
@@ -2724,7 +2723,7 @@ impl RoomSession {
     }
 
     fn get_participant_by_sid(&self, sid: &ParticipantSid) -> Option<RemoteParticipant> {
-        self.remote_participants.read().values().find(|x| &x.sid() == sid).cloned()
+        self.remote_participants.read().values().find(|p| p.matches_sid(sid)).cloned()
     }
 
     fn get_participant_by_identity(

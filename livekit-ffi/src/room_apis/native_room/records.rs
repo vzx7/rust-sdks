@@ -340,7 +340,7 @@ pub enum RoomEvent {
     Disconnected {
         reason: DisconnectReason,
     },
-    /// Counters or recording state changed. Only the newest value is kept.
+    /// The room values at the time of this update.
     RoomUpdated {
         room: RoomInfo,
     },
@@ -392,13 +392,12 @@ pub enum RoomEvent {
         participant: Arc<Participant>,
         state: EncryptionState,
     },
-    /// Only the newest value for each participant is kept.
+    /// The quality at the time of this update.
     ConnectionQualityChanged {
         participant: Arc<Participant>,
         quality: ConnectionQuality,
     },
-    /// A participant that is absent from `speakers` stopped speaking. Only
-    /// the newest value is kept.
+    /// All active speakers at this update. Each handle reads the latest audio level.
     ActiveSpeakersChanged {
         speakers: Vec<Arc<Participant>>,
     },

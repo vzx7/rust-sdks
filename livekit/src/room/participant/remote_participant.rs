@@ -598,6 +598,10 @@ impl RemoteParticipant {
         })
     }
 
+    pub(crate) fn matches_sid(&self, sid: &ParticipantSid) -> bool {
+        &self.inner.info.read().sid == sid
+    }
+
     pub fn sid(&self) -> ParticipantSid {
         self.inner.info.read().sid.clone()
     }
