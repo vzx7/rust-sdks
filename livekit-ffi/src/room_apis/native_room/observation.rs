@@ -15,7 +15,7 @@
 //! The changes of one core object, for a foreign reader.
 //!
 //! State is pulled, not queued. A getter of a core object returns its current values as a
-//! core record. An [`Changes`] waits for a change that its reader did not see, and carries
+//! core record. A [`Changes`] reader waits for a change that its reader did not see, and carries
 //! no value. Membership comes in order through [`RoomEvents`](super::RoomEvents).
 use super::*;
 use livekit::observation::Changes as CoreChanges;

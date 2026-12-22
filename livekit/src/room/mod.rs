@@ -221,6 +221,8 @@ pub enum RoomEvent {
         payload: Arc<Vec<u8>>,
         topic: Option<String>,
         kind: DataPacketKind,
+        /// Encryption of this packet, independent of later participant updates.
+        encryption_type: EncryptionType,
         participant: Option<RemoteParticipant>,
     },
     TranscriptionReceived {
@@ -2129,27 +2131,19 @@ impl RoomSession {
         participant_identity: Option<ParticipantIdentity>,
         encryption_type: proto::encryption::Type,
     ) {
-        let mut participant = participant_identity
+        let participant = participant_identity
             .as_ref()
-            .map(|identity| self.get_participant_by_identity(identity))
-            .unwrap_or(None);
+            .and_then(|identity| self.get_participant_by_identity(identity))
+            .or_else(|| participant_sid.as_ref().and_then(|sid| self.get_participant_by_sid(sid)));
 
-        if participant.is_none() {
-            participant = participant_sid
-                .as_ref()
-                .map(|sid| self.get_participant_by_sid(sid))
-                .unwrap_or(None);
-        }
-
-        // Update participant's data encryption status for regular data messages
-        if let Some(ref p) = participant {
-            use crate::e2ee::EncryptionType;
-            let is_encrypted = EncryptionType::from(encryption_type) != EncryptionType::None;
-            p.update_data_encryption_status(is_encrypted);
+        let encryption_type = EncryptionType::from(encryption_type);
+        if let Some(p) = &participant {
+            p.update_data_encryption_status(encryption_type != EncryptionType::None);
         }
 
         self.dispatcher.dispatch(RoomEvent::DataReceived {
             payload: Arc::new(payload),
+            encryption_type,
             topic,
             kind,
             participant,

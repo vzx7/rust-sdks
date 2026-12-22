@@ -48,7 +48,7 @@ pub struct RoomEvents {
 struct Streams {
     core: UnboundedReceiver<CoreRoomEvent>,
     rpc: mpsc::Receiver<RpcRequest>,
-    data_tracks: HashMap<String, Arc<RemoteDataTrack>>,
+    data_tracks: HashMap<DataTrackSid, Arc<RemoteDataTrack>>,
 }
 
 type RpcRequest = Arc<RpcInvocation>;
@@ -138,7 +138,7 @@ impl RoomEvents {
     /// Converts one core event. Reads no membership: the consumer folds the events.
     fn convert(
         event: CoreRoomEvent,
-        data_tracks: &mut HashMap<String, Arc<RemoteDataTrack>>,
+        data_tracks: &mut HashMap<DataTrackSid, Arc<RemoteDataTrack>>,
     ) -> Option<RoomEvent> {
         use RoomEvent as Out;
         let remote = |p: RemoteParticipant| Arc::new(Participant::Remote(p));
@@ -171,13 +171,21 @@ impl RoomEvents {
             }
             CoreRoomEvent::DataTrackPublished(track) => {
                 let track = Arc::new(RemoteDataTrack::new(track));
-                data_tracks.insert(track.info().sid.to_string(), track.clone());
+                data_tracks.insert(track.inner().info().sid(), track.clone());
                 Out::DataTrackPublished { identity: track.publisher_identity(), track }
             }
             CoreRoomEvent::DataTrackUnpublished(sid) => {
-                let track = data_tracks.remove(&sid.to_string())?;
+                let track = data_tracks.remove(&sid).or_else(|| {
+                    // A publisher reconnect can rotate the SID without a second publish event.
+                    let old = data_tracks
+                        .iter()
+                        .find(|(_, track)| track.inner().info().sid() == sid)?
+                        .0
+                        .clone();
+                    data_tracks.remove(&old)
+                })?;
                 Out::DataTrackUnpublished {
-                    sid: sid.to_string(),
+                    sid: sid.into(),
                     identity: track.publisher_identity(),
                     track,
                 }
@@ -296,9 +304,10 @@ impl RoomEvents {
             CoreRoomEvent::TrackSubscriptionFailed { participant, error, track_sid } => {
                 Out::TrackSubscriptionFailed { participant: remote(participant), track_sid, error }
             }
-            CoreRoomEvent::DataReceived { payload, topic, kind, participant } => {
+            CoreRoomEvent::DataReceived { payload, topic, kind, participant, encryption_type } => {
                 Out::DataReceived {
                     payload: Arc::unwrap_or_clone(payload),
+                    encryption_type,
                     topic,
                     kind,
                     participant: participant.map(remote),
