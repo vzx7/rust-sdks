@@ -306,3 +306,48 @@ async fn equal_room_updates_are_quiet_but_sid_and_time_still_wake_readers() {
     );
     room.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn participant_events_keep_their_values_while_reads_coalesce() {
+    use futures_util::FutureExt;
+    let (room, mut events) = test_room().await;
+    let mut peer = remote_info();
+    peer.attributes =
+        HashMap::from([("remove".into(), "old".into()), ("same".into(), "kept".into())]);
+    room.inner.handle_participant_update(vec![peer.clone()]);
+    let remote = Participant::Remote(room.remote_participants().into_values().next().unwrap());
+    let mut changes = remote.changes();
+    assert!(changes.next().await);
+    room.inner.handle_participant_update(vec![peer.clone()]);
+    assert!(changes.next().now_or_never().is_none());
+    while events.try_recv().is_ok() {}
+    peer.name = "B".into();
+    peer.metadata = "meta".into();
+    peer.attributes.remove("remove");
+    peer.attributes.insert("added".into(), "new".into());
+    peer.tracks[0].muted = true;
+    room.inner.handle_participant_update(vec![peer.clone()]);
+    peer.name.clear();
+    peer.tracks[0].muted = false;
+    room.inner.handle_participant_update(vec![peer]);
+    assert!(changes.next().await);
+    assert!(changes.next().now_or_never().is_none());
+    assert_eq!(remote.name(), "");
+    assert!(
+        matches!(events.try_recv(), Ok(RoomEvent::ParticipantNameChanged { name, .. }) if name == "B")
+    );
+    assert!(
+        matches!(events.try_recv(), Ok(RoomEvent::ParticipantMetadataChanged { metadata, .. }) if metadata == "meta")
+    );
+    assert!(
+        matches!(events.try_recv(), Ok(RoomEvent::ParticipantAttributesChanged { changed_attributes, .. })
+        if changed_attributes == HashMap::from([("remove".into(), String::new()), ("added".into(), "new".into())]))
+    );
+    assert!(matches!(events.try_recv(), Ok(RoomEvent::TrackMuted { .. })));
+    assert!(matches!(events.try_recv(), Ok(RoomEvent::ParticipantsUpdated { .. })));
+    assert!(
+        matches!(events.try_recv(), Ok(RoomEvent::ParticipantNameChanged { name, .. }) if name.is_empty())
+    );
+    assert!(matches!(events.try_recv(), Ok(RoomEvent::TrackUnmuted { .. })));
+    room.close().await.unwrap();
+}

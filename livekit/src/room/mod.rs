@@ -67,7 +67,7 @@ pub use crate::rtc_engine::HoldSignalCloses;
 pub use crate::rtc_engine::SimulateScenario;
 use crate::{
     e2ee::data_track::{DataTrackDecryptionProvider, DataTrackEncryptionProvider},
-    participant::ConnectionQuality,
+    participant::{ConnectionQuality, ParticipantInfo},
     prelude::*,
     registered_audio_filter_plugins,
     rtc_engine::{
@@ -773,28 +773,18 @@ impl Room {
             key_provider.set_sif_trailer(join_response.sif_trailer);
         }
 
-        let pi = join_response.participant.unwrap();
-        let pi_kind = pi.kind().into();
-        let pi_kind_details = crate::utils::convert_kind_details(&pi.kind_details);
-        let pi_state = pi.state().into();
+        let dispatcher = Arc::new(Dispatcher::default());
+        let local = join_response
+            .participant
+            .and_then(ParticipantInfo::from_proto)
+            .ok_or_else(|| RoomError::Internal("missing or invalid local participant".into()))?;
         let local_participant = LocalParticipant::new(
             rtc_engine.clone(),
-            pi_kind,
-            pi_kind_details,
-            pi.sid.try_into().unwrap(),
-            pi.identity.into(),
-            pi.name,
-            pi_state,
-            pi.metadata,
-            pi.attributes,
-            pi.joined_at_ms,
+            local,
+            dispatcher.clone(),
             e2ee_manager.encryption_type(),
-            pi.permission,
-            pi.client_protocol,
-            pi.capabilities.iter().filter_map(|&c| ClientCapability::try_from(c).ok()).collect(),
         );
 
-        let dispatcher = Arc::new(Dispatcher::<RoomEvent>::default());
         local_participant.on_local_track_published({
             let dispatcher = dispatcher.clone();
             let e2ee_manager = e2ee_manager.clone();
@@ -821,56 +811,6 @@ impl Room {
                     publication: publication.clone(),
                 };
                 e2ee_manager.on_local_track_unpublished(publication, participant);
-                dispatcher.dispatch(event);
-            }
-        });
-
-        local_participant.on_track_muted({
-            let dispatcher = dispatcher.clone();
-            move |participant, publication| {
-                let event = RoomEvent::TrackMuted { participant, publication };
-                dispatcher.dispatch(event);
-            }
-        });
-
-        local_participant.on_track_unmuted({
-            let dispatcher = dispatcher.clone();
-            move |participant, publication| {
-                let event = RoomEvent::TrackUnmuted { participant, publication };
-                dispatcher.dispatch(event);
-            }
-        });
-
-        local_participant.on_metadata_changed({
-            let dispatcher = dispatcher.clone();
-            move |participant, old_metadata, metadata| {
-                let event =
-                    RoomEvent::ParticipantMetadataChanged { participant, old_metadata, metadata };
-                dispatcher.dispatch(event);
-            }
-        });
-
-        local_participant.on_name_changed({
-            let dispatcher = dispatcher.clone();
-            move |participant, old_name, name| {
-                let event = RoomEvent::ParticipantNameChanged { participant, old_name, name };
-                dispatcher.dispatch(event);
-            }
-        });
-
-        local_participant.on_attributes_changed({
-            let dispatcher = dispatcher.clone();
-            move |participant, changed_attributes| {
-                let event =
-                    RoomEvent::ParticipantAttributesChanged { participant, changed_attributes };
-                dispatcher.dispatch(event);
-            }
-        });
-
-        local_participant.on_permission_changed({
-            let dispatcher = dispatcher.clone();
-            move |participant, permission| {
-                let event = RoomEvent::ParticipantPermissionChanged { participant, permission };
                 dispatcher.dispatch(event);
             }
         });
@@ -966,40 +906,14 @@ impl Room {
         });
 
         for pi in join_response.other_participants {
-            let participant = {
-                let pi = pi.clone();
-                let pi_kind = pi.kind().into();
-                let pi_kind_details = crate::utils::convert_kind_details(&pi.kind_details);
-                let pi_state = pi.state().into();
-                inner.create_participant(
-                    pi_kind,
-                    pi_kind_details,
-                    pi.sid.try_into().unwrap(),
-                    pi.identity.into(),
-                    pi.name,
-                    pi_state,
-                    pi.metadata,
-                    pi.attributes,
-                    pi.joined_at_ms,
-                    pi.permission,
-                    pi.client_protocol,
-                    pi.capabilities
-                        .iter()
-                        .filter_map(|&c| ClientCapability::try_from(c).ok())
-                        .collect(),
-                )
-            };
-            if let Some(participant) = participant {
-                participant.update_info(pi.clone());
-            }
+            inner.create_participant(pi, false);
         }
 
-        // Get the initial states (Can be useful on some usecases, like the FfiServer)
-        // Getting them here ensure nothing happening before (Like a new participant joining)
-        // because the room task is not started yet
-        let participants = inner.remote_participants.read().clone();
-        let participants_with_tracks = participants
-            .into_values()
+        // Capture the roster before starting the engine loop.
+        let participants_with_tracks = inner
+            .remote_participants
+            .read()
+            .values()
             .map(|p| (p.clone(), p.track_publications().into_values().collect()))
             .collect();
 
@@ -1618,13 +1532,13 @@ impl RoomSession {
         // only update non-disconnected participants to refresh info
         let mut participants: Vec<Participant> = Vec::new();
         for pi in updates {
-            let participant_sid = pi.sid.clone().try_into().unwrap();
+            let Ok(participant_sid) = ParticipantSid::try_from(pi.sid.clone()) else { continue };
             let participant_identity: ParticipantIdentity = pi.identity.clone().into();
 
             if participant_sid == self.local_participant.sid()
                 || participant_identity == self.local_participant.identity()
             {
-                self.local_participant.clone().update_info(pi);
+                self.local_participant.update_info(pi);
                 participants.push(Participant::Local(self.local_participant.clone()));
                 continue;
             }
@@ -1643,7 +1557,7 @@ impl RoomSession {
             if pi.state == proto::participant_info::State::Disconnected as i32 {
                 if let Some(remote_participant) = remote_participant {
                     // need to update to get the correct disconnect reason
-                    remote_participant.update_info(pi.clone());
+                    remote_participant.update_info(pi);
                     self.clone().handle_participant_disconnect(remote_participant)
                 } else {
                     // Ignore, just received the ParticipantInfo but the participant is already
@@ -1651,49 +1565,14 @@ impl RoomSession {
                 }
             } else if let Some(remote_participant) = remote_participant {
                 let already_active = remote_participant.state() == ParticipantState::Active;
-                remote_participant.update_info(pi.clone());
+                remote_participant.update_info(pi);
                 if !already_active && remote_participant.state() == ParticipantState::Active {
                     self.dispatcher
                         .dispatch(RoomEvent::ParticipantActive(remote_participant.clone()));
                 }
                 participants.push(Participant::Remote(remote_participant));
             } else {
-                // Create a new participant
-                let Some(remote_participant) = ({
-                    let pi = pi.clone();
-                    let pi_kind = pi.kind().into();
-                    let pi_kind_details = crate::utils::convert_kind_details(&pi.kind_details);
-                    let pi_state = pi.state().into();
-                    self.create_participant(
-                        pi_kind,
-                        pi_kind_details,
-                        pi.sid.try_into().unwrap(),
-                        pi.identity.into(),
-                        pi.name,
-                        pi_state,
-                        pi.metadata,
-                        pi.attributes,
-                        pi.joined_at_ms,
-                        pi.permission,
-                        pi.client_protocol,
-                        pi.capabilities
-                            .iter()
-                            .filter_map(|&c| ClientCapability::try_from(c).ok())
-                            .collect(),
-                    )
-                }) else {
-                    continue;
-                };
-
-                self.dispatcher
-                    .dispatch(RoomEvent::ParticipantConnected(remote_participant.clone()));
-
-                if remote_participant.state() == ParticipantState::Active {
-                    // Already active, also emit active event
-                    self.dispatcher
-                        .dispatch(RoomEvent::ParticipantActive(remote_participant.clone()));
-                }
-                remote_participant.update_info(pi.clone()); // Add tracks
+                self.create_participant(pi, true);
             }
         }
         if !participants.is_empty() {
@@ -2539,58 +2418,22 @@ impl RoomSession {
         }
     }
 
-    /// Create a new participant
-    /// Also add it to the participants list
-    fn create_participant(
-        self: &Arc<Self>,
-        kind: ParticipantKind,
-        kind_details: Vec<ParticipantKindDetail>,
-        sid: ParticipantSid,
-        identity: ParticipantIdentity,
-        name: String,
-        state: participant::ParticipantState,
-        metadata: String,
-        attributes: HashMap<String, String>,
-        joined_at: i64,
-        permission: Option<proto::ParticipantPermission>,
-        client_protocol: i32,
-        capabilities: Vec<ClientCapability>,
-    ) -> Option<RemoteParticipant> {
+    /// Join-time peers arrive in Connected. Later joins precede their publication events.
+    fn create_participant(&self, mut pi: proto::ParticipantInfo, announce: bool) {
+        let tracks = std::mem::take(&mut pi.tracks);
+        let Some(info) = ParticipantInfo::from_proto(pi) else { return };
         let mut participants = self.remote_participants.write();
         if self.closing.load(Ordering::Relaxed) {
-            log::debug!("ignoring participant {identity}: room is closing");
-            return None;
+            log::debug!("ignoring participant {}: room is closing", info.identity);
+            return;
         }
+        let identity = info.identity.clone();
         let participant = RemoteParticipant::new(
             self.rtc_engine.clone(),
-            kind,
-            kind_details,
-            sid.clone(),
-            identity.clone(),
-            name,
-            state,
-            metadata,
-            attributes,
-            joined_at,
+            info,
+            self.dispatcher.clone(),
             self.auto_subscribe,
-            permission,
-            client_protocol,
-            capabilities,
         );
-
-        participant.on_track_published({
-            let dispatcher = self.dispatcher.clone();
-            move |participant, publication| {
-                dispatcher.dispatch(RoomEvent::TrackPublished { participant, publication });
-            }
-        });
-
-        participant.on_track_unpublished({
-            let dispatcher = self.dispatcher.clone();
-            move |participant, publication| {
-                dispatcher.dispatch(RoomEvent::TrackUnpublished { participant, publication });
-            }
-        });
 
         participant.on_track_subscribed({
             let dispatcher = self.dispatcher.clone();
@@ -2620,78 +2463,15 @@ impl RoomSession {
             }
         });
 
-        participant.on_track_subscription_failed({
-            let dispatcher = self.dispatcher.clone();
-            move |participant, track_sid, error| {
-                dispatcher.dispatch(RoomEvent::TrackSubscriptionFailed {
-                    participant,
-                    track_sid,
-                    error,
-                });
-            }
-        });
-
-        participant.on_track_muted({
-            let dispatcher = self.dispatcher.clone();
-            move |participant, publication| {
-                let event = RoomEvent::TrackMuted { participant, publication };
-                dispatcher.dispatch(event);
-            }
-        });
-
-        participant.on_track_unmuted({
-            let dispatcher = self.dispatcher.clone();
-            move |participant, publication| {
-                let event = RoomEvent::TrackUnmuted { participant, publication };
-                dispatcher.dispatch(event);
-            }
-        });
-
-        participant.on_metadata_changed({
-            let dispatcher = self.dispatcher.clone();
-            move |participant, old_metadata, metadata| {
-                let event =
-                    RoomEvent::ParticipantMetadataChanged { participant, old_metadata, metadata };
-                dispatcher.dispatch(event);
-            }
-        });
-
-        participant.on_name_changed({
-            let dispatcher = self.dispatcher.clone();
-            move |participant, old_name, name| {
-                let event = RoomEvent::ParticipantNameChanged { participant, old_name, name };
-                dispatcher.dispatch(event);
-            }
-        });
-
-        participant.on_attributes_changed({
-            let dispatcher = self.dispatcher.clone();
-            move |participant, changed_attributes| {
-                let event =
-                    RoomEvent::ParticipantAttributesChanged { participant, changed_attributes };
-                dispatcher.dispatch(event);
-            }
-        });
-
-        participant.on_permission_changed({
-            let dispatcher = self.dispatcher.clone();
-            move |participant, permission| {
-                let event = RoomEvent::ParticipantPermissionChanged { participant, permission };
-                dispatcher.dispatch(event);
-            }
-        });
-
-        participant.on_encryption_status_changed({
-            let dispatcher = self.dispatcher.clone();
-            move |participant, is_encrypted| {
-                let event =
-                    RoomEvent::ParticipantEncryptionStatusChanged { participant, is_encrypted };
-                dispatcher.dispatch(event);
-            }
-        });
-
         participants.insert(identity, participant.clone());
-        Some(participant)
+        drop(participants);
+        if announce {
+            self.dispatcher.dispatch(RoomEvent::ParticipantConnected(participant.clone()));
+            if participant.state() == ParticipantState::Active {
+                self.dispatcher.dispatch(RoomEvent::ParticipantActive(participant.clone()));
+            }
+        }
+        participant.apply_update(None, tracks);
     }
 
     /// A participant has disconnected
