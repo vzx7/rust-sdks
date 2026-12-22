@@ -240,6 +240,11 @@ fn real_room_media_initial_publications_audio_video_and_teardown() {
         let name = unique("media");
         let options = || if encrypted { encrypted_options(&name) } else { connect_options() };
         let sender = Peer::join_options(&name, "publisher", options());
+        let mut witness = Peer::join_options(
+            &name,
+            "witness",
+            RoomOptions { auto_subscribe: false, ..options() },
+        );
         let audio = block_on(LocalAudioTrack::new("pcm".into(), 1)).expect("PCM source");
         let publication = block_on(
             audio.publish(sender.room.clone(), media_publish_options(TrackSource::Microphone)),
@@ -251,6 +256,13 @@ fn real_room_media_initial_publications_audio_video_and_teardown() {
             if encrypted { EncryptionType::Gcm } else { EncryptionType::None }
         );
         let sid = info.sid();
+        // A local publish can finish before the SFU advertises the track. Wait for the
+        // advertisement so the assertion below exercises the initial roster deterministically.
+        witness.expect(|event| match event {
+            RoomEvent::TrackPublished { publication, .. } if publication.sid() == sid => Some(()),
+            _ => None,
+        });
+        witness.leave();
         let mut receiver = Peer::join_options(
             &name,
             "subscriber",

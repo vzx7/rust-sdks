@@ -374,7 +374,7 @@ impl Peer {
     /// Reads events until data arrives.
     fn expect_data(&mut self) -> Data {
         self.expect(|event| match event {
-            RoomEvent::DataReceived { payload, topic, kind, participant } => Some(Data {
+            RoomEvent::DataReceived { payload, topic, kind, participant, .. } => Some(Data {
                 payload: payload.clone(),
                 topic: topic.clone(),
                 kind: *kind,
@@ -747,15 +747,18 @@ fn an_abandoned_wait_for_the_end_can_be_joined_again() {
 
 /// Reads the room inside the wake, as an inline foreign continuation does.
 struct Reenter {
-    room: Arc<Room>,
+    // A channel may hold the last waker past EOF. The probe must not keep the room alive.
+    room: std::sync::Weak<Room>,
     thread: thread::Thread,
     wakes: std::sync::atomic::AtomicUsize,
 }
 
 impl Wake for Reenter {
     fn wake(self: Arc<Self>) {
-        let _ = self.room.info();
-        let _ = self.room.local().info();
+        if let Some(room) = self.room.upgrade() {
+            let _ = room.info();
+            let _ = room.local().info();
+        }
         self.wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.thread.unpark();
     }
@@ -780,8 +783,11 @@ fn event_wake_can_read_the_room() {
             end(room);
         })
     };
-    let reenter =
-        Arc::new(Reenter { room: peer.room.clone(), thread: thread::current(), wakes: 0.into() });
+    let reenter = Arc::new(Reenter {
+        room: Arc::downgrade(&peer.room),
+        thread: thread::current(),
+        wakes: 0.into(),
+    });
     let first = peer.seen.len();
     {
         let waker = Waker::from(reenter.clone());
@@ -804,8 +810,6 @@ fn event_wake_can_read_the_room() {
     let order: Vec<_> = peer.seen[first..].iter().filter_map(metadata_changed).collect();
     assert_eq!(order, (0..20).map(|index| index.to_string()).collect::<Vec<_>>());
     assert!(reenter.wakes.load(std::sync::atomic::Ordering::SeqCst) > 0);
-    // The event channel keeps the last waker until `leave` drops the events.
-    drop(reenter);
     peer.leave();
 }
 

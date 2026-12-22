@@ -1431,7 +1431,7 @@ async fn forward_event(
                 .into(),
             );
         }
-        RoomEvent::DataReceived { payload, kind, participant, topic } => {
+        RoomEvent::DataReceived { payload, kind, participant, topic, .. } => {
             let handle_id = server.next_id();
             let buffer_info = proto::BufferInfo {
                 data_ptr: payload.as_ptr() as u64,

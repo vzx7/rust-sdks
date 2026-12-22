@@ -455,6 +455,7 @@ pub enum RoomEvent {
         topic: Option<String>,
         kind: DataPacketKind,
         participant: Option<Arc<Participant>>,
+        encryption_type: EncryptionType,
     },
     /// A DTMF packet received through the core.
     DtmfReceived {
