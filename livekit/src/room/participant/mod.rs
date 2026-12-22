@@ -16,12 +16,13 @@ use std::{collections::HashMap, fmt::Debug, sync::Arc};
 
 use libwebrtc::enum_dispatch;
 use livekit_protocol as proto;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 
 use crate::{
     observation::{Changes, Observed},
     prelude::*,
     rtc_engine::RtcEngine,
+    utils::observer::Dispatcher,
 };
 
 mod local_participant;
@@ -126,13 +127,12 @@ impl Participant {
         pub(crate) fn update_info(self: &Self, info: proto::ParticipantInfo) -> ();
 
         // Internal functions called by the Room when receiving the associated signal messages
-        pub(crate) fn set_connection_quality(self: &Self, quality: ConnectionQuality) -> ();
         pub(crate) fn update_data_encryption_status(self: &Self, is_encrypted: bool) -> ();
     );
 
     #[cfg(test)]
     fn contains_publication(&self, publication: &TrackPublication) -> bool {
-        let inner = self.observation_inner();
+        let inner = self.inner();
         let tracks = inner.track_publications.read();
         !inner.info.is_terminal()
             && tracks
@@ -141,7 +141,7 @@ impl Participant {
     }
 
     pub(crate) fn set_speaker(&self, speaking: bool, level: f32) {
-        let inner = self.observation_inner();
+        let inner = self.inner();
         let mut info = inner.info.write();
         if !inner.info.is_terminal() && (info.speaking != speaking || info.audio_level != level) {
             info.speaking = speaking;
@@ -149,7 +149,15 @@ impl Participant {
         }
     }
 
-    fn observation_inner(&self) -> &ParticipantInner {
+    pub(crate) fn set_connection_quality(&self, quality: ConnectionQuality) {
+        let inner = self.inner();
+        let mut info = inner.info.write();
+        if !inner.info.is_terminal() && info.connection_quality != quality {
+            info.connection_quality = quality;
+        }
+    }
+
+    fn inner(&self) -> &ParticipantInner {
         match self {
             Self::Local(p) => &p.inner,
             Self::Remote(p) => &p.inner,
@@ -159,25 +167,22 @@ impl Participant {
     /// The values of this participant, read together. Publications are not part of it:
     /// read them with [`Self::track_publications`] and follow them through the room events.
     pub fn info(&self) -> ParticipantInfo {
-        self.observation_inner().info.read().clone()
+        self.inner().info.read().clone()
     }
 
     /// The changes of [`Self::info`], for one reader. It ends when the participant left.
     pub fn changes(&self) -> Changes {
-        self.observation_inner().info.changes()
+        self.inner().info.changes()
     }
 
     pub(crate) fn finish_observation(&self) {
-        let inner = self.observation_inner();
+        let inner = self.inner();
         // The membership lock is held too, so no membership change crosses the end.
         inner.info.finish(inner.track_publications.write());
     }
 
     pub fn track_publications(&self) -> HashMap<TrackSid, TrackPublication> {
-        match self {
-            Participant::Local(p) => p.internal_track_publications(),
-            Participant::Remote(p) => p.internal_track_publications(),
-        }
+        self.inner().track_publications.read().clone()
     }
 }
 
@@ -203,24 +208,33 @@ pub struct ParticipantInfo {
     pub capabilities: Vec<ClientCapability>,
 }
 
-type TrackMutedHandler = Box<dyn Fn(Participant, TrackPublication) + Send>;
-type TrackUnmutedHandler = Box<dyn Fn(Participant, TrackPublication) + Send>;
-type MetadataChangedHandler = Box<dyn Fn(Participant, String, String) + Send>;
-type AttributesChangedHandler = Box<dyn Fn(Participant, HashMap<String, String>) + Send>;
-type NameChangedHandler = Box<dyn Fn(Participant, String, String) + Send>;
-type EncryptionStatusChangedHandler = Box<dyn Fn(Participant, bool) + Send>;
-type PermissionChangedHandler =
-    Box<dyn Fn(Participant, Option<proto::ParticipantPermission>) + Send>;
-
-#[derive(Default)]
-struct ParticipantEvents {
-    track_muted: Mutex<Option<TrackMutedHandler>>,
-    track_unmuted: Mutex<Option<TrackUnmutedHandler>>,
-    metadata_changed: Mutex<Option<MetadataChangedHandler>>,
-    attributes_changed: Mutex<Option<AttributesChangedHandler>>,
-    name_changed: Mutex<Option<NameChangedHandler>>,
-    encryption_status_changed: Mutex<Option<EncryptionStatusChangedHandler>>,
-    permission_changed: Mutex<Option<PermissionChangedHandler>>,
+impl ParticipantInfo {
+    /// Consume the server fields once. The room applies publication changes separately.
+    pub(super) fn from_proto(info: proto::ParticipantInfo) -> Option<Self> {
+        Some(Self {
+            state: info.state().into(),
+            disconnect_reason: info.disconnect_reason().into(),
+            kind: info.kind().into(),
+            kind_details: crate::utils::convert_kind_details(&info.kind_details),
+            sid: info.sid.try_into().ok()?,
+            identity: info.identity.into(),
+            name: info.name,
+            metadata: info.metadata,
+            attributes: info.attributes,
+            joined_at: info.joined_at_ms,
+            permission: info.permission,
+            client_protocol: info.client_protocol,
+            capabilities: info
+                .capabilities
+                .into_iter()
+                .filter_map(|c| ClientCapability::try_from(c).ok())
+                .collect(),
+            is_encrypted: false,
+            speaking: false,
+            audio_level: 0.0,
+            connection_quality: ConnectionQuality::Excellent,
+        })
+    }
 }
 
 pub(super) struct ParticipantInner {
@@ -228,7 +242,7 @@ pub(super) struct ParticipantInner {
     /// Counts the writes of `info`. Lock order: `track_publications`, then `info`.
     info: Observed<ParticipantInfo>,
     track_publications: RwLock<HashMap<TrackSid, TrackPublication>>,
-    events: Arc<ParticipantEvents>,
+    dispatcher: Arc<Dispatcher<RoomEvent>>,
     is_data_encrypted: RwLock<Option<bool>>,
 }
 
@@ -255,155 +269,66 @@ pub(super) fn active_speakers<'a>(
         .collect()
 }
 
-pub(super) fn new_inner(
+fn new_inner(
     rtc_engine: Arc<RtcEngine>,
-    sid: ParticipantSid,
-    identity: ParticipantIdentity,
-    name: String,
-    state: ParticipantState,
-    metadata: String,
-    attributes: HashMap<String, String>,
-    kind: ParticipantKind,
-    kind_details: Vec<ParticipantKindDetail>,
-    joined_at: i64,
-    permission: Option<proto::ParticipantPermission>,
-    client_protocol: i32,
-    capabilities: Vec<ClientCapability>,
+    info: ParticipantInfo,
+    dispatcher: Arc<Dispatcher<RoomEvent>>,
 ) -> Arc<ParticipantInner> {
     Arc::new(ParticipantInner {
         rtc_engine,
-        info: Observed::new(ParticipantInfo {
-            is_encrypted: false,
-            sid,
-            identity,
-            name,
-            state,
-            metadata,
-            attributes,
-            kind,
-            kind_details,
-            speaking: false,
-            audio_level: 0.0,
-            connection_quality: ConnectionQuality::Excellent,
-            disconnect_reason: DisconnectReason::UnknownReason,
-            joined_at,
-            permission,
-            client_protocol,
-            capabilities,
-        }),
+        info: Observed::new(info),
         track_publications: Default::default(),
-        events: Default::default(),
+        dispatcher,
         is_data_encrypted: RwLock::new(None),
     })
 }
 
-pub(super) fn update_info(
-    inner: &Arc<ParticipantInner>,
-    participant: &Participant,
-    new_info: proto::ParticipantInfo,
-) {
+fn update_info(participant: Participant, new_info: proto::ParticipantInfo) {
+    let Some(mut next) = ParticipantInfo::from_proto(new_info) else { return };
+    let inner = participant.inner();
     let mut info = inner.info.write();
     if inner.info.is_terminal() {
         return;
     }
-    info.state = new_info.state().into();
-    info.disconnect_reason = new_info.disconnect_reason().into();
-    info.kind = new_info.kind().into();
-    info.kind_details = crate::utils::convert_kind_details(&new_info.kind_details);
-    info.sid = new_info.sid.try_into().unwrap();
-    info.identity = new_info.identity.into();
-    info.joined_at = new_info.joined_at_ms;
-
-    let old_name = std::mem::replace(&mut info.name, new_info.name.clone());
-    let old_metadata = std::mem::replace(&mut info.metadata, new_info.metadata.clone());
-    let old_attributes = std::mem::replace(&mut info.attributes, new_info.attributes.clone());
+    // These are driven by separate engine events.
+    next.speaking = info.speaking;
+    next.audio_level = info.audio_level;
+    next.connection_quality = info.connection_quality;
+    next.is_encrypted = info.is_encrypted;
+    if *info == next {
+        return;
+    }
+    let old = std::mem::replace(&mut *info, next);
+    if old.name != info.name {
+        inner.dispatcher.enqueue(RoomEvent::ParticipantNameChanged {
+            participant: participant.clone(),
+            old_name: old.name,
+            name: info.name.clone(),
+        });
+    }
+    if old.metadata != info.metadata {
+        inner.dispatcher.enqueue(RoomEvent::ParticipantMetadataChanged {
+            participant: participant.clone(),
+            old_metadata: old.metadata,
+            metadata: info.metadata.clone(),
+        });
+    }
     let changed_attributes =
-        crate::utils::calculate_changed_attributes(old_attributes, new_info.attributes.clone());
-    let old_permission = std::mem::replace(&mut info.permission, new_info.permission.clone());
-    info.client_protocol = new_info.client_protocol;
-    info.capabilities =
-        new_info.capabilities.iter().filter_map(|&c| ClientCapability::try_from(c).ok()).collect();
+        crate::utils::calculate_changed_attributes(old.attributes, &info.attributes);
+    if !changed_attributes.is_empty() {
+        inner.dispatcher.enqueue(RoomEvent::ParticipantAttributesChanged {
+            participant: participant.clone(),
+            changed_attributes,
+        });
+    }
+    if old.permission != info.permission {
+        inner.dispatcher.enqueue(RoomEvent::ParticipantPermissionChanged {
+            participant: participant.clone(),
+            permission: info.permission.clone(),
+        });
+    }
     drop(info);
-    if old_name != new_info.name {
-        if let Some(cb) = inner.events.name_changed.lock().as_ref() {
-            cb(participant.clone(), old_name, new_info.name);
-        }
-    }
-    if old_metadata != new_info.metadata {
-        if let Some(cb) = inner.events.metadata_changed.lock().as_ref() {
-            cb(participant.clone(), old_metadata, new_info.metadata);
-        }
-    }
-    if changed_attributes.len() != 0 {
-        if let Some(cb) = inner.events.attributes_changed.lock().as_ref() {
-            cb(participant.clone(), changed_attributes);
-        }
-    }
-    if old_permission != new_info.permission {
-        if let Some(cb) = inner.events.permission_changed.lock().as_ref() {
-            cb(participant.clone(), new_info.permission.clone());
-        }
-    }
-}
-
-pub(super) fn set_connection_quality(
-    inner: &Arc<ParticipantInner>,
-    _participant: &Participant,
-    quality: ConnectionQuality,
-) {
-    let mut info = inner.info.write();
-    if !inner.info.is_terminal() && info.connection_quality != quality {
-        info.connection_quality = quality;
-    }
-}
-
-pub(super) fn on_track_muted(
-    inner: &Arc<ParticipantInner>,
-    handler: impl Fn(Participant, TrackPublication) + Send + 'static,
-) {
-    *inner.events.track_muted.lock() = Some(Box::new(handler));
-}
-
-pub(super) fn on_track_unmuted(
-    inner: &Arc<ParticipantInner>,
-    handler: impl Fn(Participant, TrackPublication) + Send + 'static,
-) {
-    *inner.events.track_unmuted.lock() = Some(Box::new(handler));
-}
-
-pub(super) fn on_metadata_changed(
-    inner: &Arc<ParticipantInner>,
-    handler: impl Fn(Participant, String, String) + Send + 'static,
-) {
-    *inner.events.metadata_changed.lock() = Some(Box::new(handler));
-}
-
-pub(super) fn on_name_changed(
-    inner: &Arc<ParticipantInner>,
-    handler: impl Fn(Participant, String, String) + Send + 'static,
-) {
-    *inner.events.name_changed.lock() = Some(Box::new(handler));
-}
-
-pub(super) fn on_attributes_changed(
-    inner: &Arc<ParticipantInner>,
-    handler: impl Fn(Participant, HashMap<String, String>) + Send + 'static,
-) {
-    *inner.events.attributes_changed.lock() = Some(Box::new(handler));
-}
-
-pub(super) fn on_encryption_status_changed(
-    inner: &Arc<ParticipantInner>,
-    handler: impl Fn(Participant, bool) + Send + 'static,
-) {
-    *inner.events.encryption_status_changed.lock() = Some(Box::new(handler));
-}
-
-pub(super) fn on_permission_changed(
-    inner: &Arc<ParticipantInner>,
-    handler: impl Fn(Participant, Option<proto::ParticipantPermission>) + Send + 'static,
-) {
-    *inner.events.permission_changed.lock() = Some(Box::new(handler));
+    inner.dispatcher.flush();
 }
 
 pub(super) fn update_encryption_status(inner: &Arc<ParticipantInner>, participant: &Participant) {
@@ -430,8 +355,11 @@ pub(super) fn update_encryption_status(inner: &Arc<ParticipantInner>, participan
         // Last: the write guard wakes the observers when it drops.
         drop(info);
 
-        if let Some(cb) = inner.events.encryption_status_changed.lock().as_ref() {
-            cb(participant.clone(), is_encrypted);
+        if !participant.is_local() {
+            inner.dispatcher.dispatch(RoomEvent::ParticipantEncryptionStatusChanged {
+                participant: participant.clone(),
+                is_encrypted,
+            });
         }
     }
 }
@@ -497,7 +425,7 @@ pub(super) fn remove_publication_if(
     let publication = tracks.remove(sid);
     // Removal remains atomic; unlink outside the map lock so an in-flight callback can reenter.
     drop(tracks);
-    if let Some(publication) = publication.clone() {
+    if let Some(publication) = &publication {
         // remove events
         publication.on_muted(|_| {});
         publication.on_unmuted(|_| {});
@@ -522,57 +450,29 @@ pub(super) fn add_publication(
     }
     let replaced = tracks.insert(publication.sid(), publication.clone());
 
-    publication.on_muted({
-        let events = inner.events.clone();
+    let mute_changed = |muted| {
         let participant = participant.clone();
-        let rtc_engine = inner.rtc_engine.clone();
-        move |publication| {
-            if let Some(cb) = events.track_muted.lock().as_ref() {
-                if !publication.is_remote() {
-                    let rtc_engine = rtc_engine.clone();
-                    let publication_cloned = publication.clone();
-                    tokio::spawn(async move {
-                        let engine_request = rtc_engine
-                            .mute_track(proto::MuteTrackRequest {
-                                sid: publication_cloned.sid().to_string(),
-                                muted: true,
-                            })
-                            .await;
-                        if let Err(e) = engine_request {
-                            log::error!("could not mute track: {e:?}");
-                        }
-                    });
-                }
-                cb(participant.clone(), publication);
+        move |publication: TrackPublication| {
+            let inner = participant.inner();
+            if !publication.is_remote() {
+                let engine = inner.rtc_engine.clone();
+                let sid = publication.sid().to_string();
+                tokio::spawn(async move {
+                    if let Err(e) = engine.mute_track(proto::MuteTrackRequest { sid, muted }).await
+                    {
+                        log::error!("could not set track mute: {e:?}");
+                    }
+                });
             }
+            inner.dispatcher.dispatch(if muted {
+                RoomEvent::TrackMuted { participant: participant.clone(), publication }
+            } else {
+                RoomEvent::TrackUnmuted { participant: participant.clone(), publication }
+            });
         }
-    });
-
-    publication.on_unmuted({
-        let events = inner.events.clone();
-        let participant = participant.clone();
-        let rtc_engine = inner.rtc_engine.clone();
-        move |publication| {
-            if let Some(cb) = events.track_unmuted.lock().as_ref() {
-                if !publication.is_remote() {
-                    let rtc_engine = rtc_engine.clone();
-                    let publication_cloned = publication.clone();
-                    tokio::spawn(async move {
-                        let engine_request = rtc_engine
-                            .mute_track(proto::MuteTrackRequest {
-                                sid: publication_cloned.sid().to_string(),
-                                muted: false,
-                            })
-                            .await;
-                        if let Err(e) = engine_request {
-                            log::error!("could not unmute track: {e:?}");
-                        }
-                    });
-                }
-                cb(participant.clone(), publication);
-            }
-        }
-    });
+    };
+    publication.on_muted(mute_changed(true));
+    publication.on_unmuted(mute_changed(false));
     drop(tracks);
 
     // A publication that lost its place in the map is ended, as after a removal.
@@ -725,13 +625,18 @@ mod observation_tests {
         let mut changes = participant.changes();
         assert!(changes.next().await);
         let initial = participant.info();
-        let (sent, received) = std::sync::mpsc::channel();
-        if let Participant::Local(local) = &participant {
-            local.on_name_changed(move |p, _, _| {
-                // A callback can read the values. It must not run under info.write().
-                sent.send(p.info()).unwrap();
-            });
+        // A synchronous event wake can read the committed participant without blocking.
+        struct ReadOnWake(Participant, std::sync::mpsc::Sender<ParticipantInfo>);
+        impl std::task::Wake for ReadOnWake {
+            fn wake(self: Arc<Self>) {
+                self.1.send(self.0.info()).unwrap();
+            }
         }
+        let (sent, received) = std::sync::mpsc::channel();
+        let waker = std::task::Waker::from(Arc::new(ReadOnWake(participant.clone(), sent)));
+        let mut events = room.subscribe();
+        let mut cx = std::task::Context::from_waker(&waker);
+        while events.poll_recv(&mut cx).is_ready() {}
         participant.update_info(proto::ParticipantInfo {
             sid: initial.sid.to_string(),
             identity: initial.identity.to_string(),
@@ -881,7 +786,7 @@ mod observation_tests {
         assert!(wait.await);
         assert!(!remote.info().is_encrypted);
         room.inner.release_remote_participants();
-        assert!(remote.observation_inner().info.is_terminal());
+        assert!(remote.inner().info.is_terminal());
         assert!(room.remote_participants().is_empty());
         assert!(!room.inner.info.is_terminal());
         room.inner.handle_participant_update(vec![proto::ParticipantInfo {

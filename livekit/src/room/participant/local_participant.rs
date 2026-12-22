@@ -23,8 +23,8 @@ use std::{
 };
 
 use super::{
-    ClientCapability, ConnectionQuality, ParticipantInner, ParticipantKind, ParticipantKindDetail,
-    ParticipantState, ParticipantTrackPermission,
+    ConnectionQuality, ParticipantInner, ParticipantKind, ParticipantKindDetail, ParticipantState,
+    ParticipantTrackPermission,
 };
 use crate::{
     data_stream::api::{
@@ -253,36 +253,12 @@ impl Debug for LocalParticipant {
 impl LocalParticipant {
     pub(crate) fn new(
         rtc_engine: Arc<RtcEngine>,
-        kind: ParticipantKind,
-        kind_details: Vec<ParticipantKindDetail>,
-        sid: ParticipantSid,
-        identity: ParticipantIdentity,
-        name: String,
-        state: ParticipantState,
-        metadata: String,
-        attributes: HashMap<String, String>,
-        joined_at: i64,
+        info: super::ParticipantInfo,
+        dispatcher: Arc<super::Dispatcher<RoomEvent>>,
         encryption_type: EncryptionType,
-        permission: Option<proto::ParticipantPermission>,
-        client_protocol: i32,
-        capabilities: Vec<ClientCapability>,
     ) -> Self {
         Self {
-            inner: super::new_inner(
-                rtc_engine,
-                sid,
-                identity,
-                name,
-                state,
-                metadata,
-                attributes,
-                kind,
-                kind_details,
-                joined_at,
-                permission,
-                client_protocol,
-                capabilities,
-            ),
+            inner: super::new_inner(rtc_engine, info, dispatcher),
             local: Arc::new(LocalInfo {
                 events: LocalEvents::default(),
                 encryption_type,
@@ -301,16 +277,8 @@ impl LocalParticipant {
         self.local.session.read().as_ref().and_then(|s| s.upgrade())
     }
 
-    pub(crate) fn internal_track_publications(&self) -> HashMap<TrackSid, TrackPublication> {
-        self.inner.track_publications.read().clone()
-    }
-
     pub(crate) fn update_info(&self, info: proto::ParticipantInfo) {
-        super::update_info(&self.inner, &Participant::Local(self.clone()), info);
-    }
-
-    pub(crate) fn set_connection_quality(&self, quality: ConnectionQuality) {
-        super::set_connection_quality(&self.inner, &Participant::Local(self.clone()), quality);
+        super::update_info(Participant::Local(self.clone()), info);
     }
 
     pub(crate) fn on_local_track_published(
@@ -325,48 +293,6 @@ impl LocalParticipant {
         handler: impl Fn(LocalParticipant, LocalTrackPublication) + Send + 'static,
     ) {
         *self.local.events.local_track_unpublished.lock() = Some(Box::new(handler));
-    }
-
-    pub(crate) fn on_track_muted(
-        &self,
-        handler: impl Fn(Participant, TrackPublication) + Send + 'static,
-    ) {
-        super::on_track_muted(&self.inner, handler)
-    }
-
-    pub(crate) fn on_track_unmuted(
-        &self,
-        handler: impl Fn(Participant, TrackPublication) + Send + 'static,
-    ) {
-        super::on_track_unmuted(&self.inner, handler)
-    }
-
-    pub(crate) fn on_metadata_changed(
-        &self,
-        handler: impl Fn(Participant, String, String) + Send + 'static,
-    ) {
-        super::on_metadata_changed(&self.inner, handler)
-    }
-
-    pub(crate) fn on_name_changed(
-        &self,
-        handler: impl Fn(Participant, String, String) + Send + 'static,
-    ) {
-        super::on_name_changed(&self.inner, handler)
-    }
-
-    pub(crate) fn on_attributes_changed(
-        &self,
-        handler: impl Fn(Participant, HashMap<String, String>) + Send + 'static,
-    ) {
-        super::on_attributes_changed(&self.inner, handler)
-    }
-
-    pub(crate) fn on_permission_changed(
-        &self,
-        handler: impl Fn(Participant, Option<proto::ParticipantPermission>) + Send + 'static,
-    ) {
-        super::on_permission_changed(&self.inner, handler)
     }
 
     pub(crate) fn add_publication(&self, publication: TrackPublication) {
