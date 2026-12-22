@@ -15,6 +15,9 @@
  */
 
 #include "livekit/peer_connection_factory.h"
+#if defined(WEBRTC_LINUX) && !defined(WEBRTC_ANDROID)
+#include "livekit/system_cert_verifier.h"
+#endif
 
 #include <memory>
 #include <utility>
@@ -171,6 +174,10 @@ PeerConnectionFactory::PeerConnectionFactory(
     bool enable_warp)
     : rtc_runtime_(rtc_runtime),
       env_(CreateEnvironment(zero_playout_delay, enable_warp)) {
+#if defined(WEBRTC_LINUX) && !defined(WEBRTC_ANDROID)
+  install_system_cert_verifier();
+#endif
+
   webrtc::PeerConnectionFactoryDependencies dependencies;
   dependencies.network_thread = rtc_runtime_->network_thread();
   dependencies.worker_thread = rtc_runtime_->worker_thread();

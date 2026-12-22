@@ -62,6 +62,10 @@ fn main() {
         rust_files.push("src/desktop_capturer.rs");
     }
 
+    if target_os == "linux" {
+        rust_files.push("src/system_cert_verifier.rs");
+    }
+
     let mut builder = cxx_build::bridges(rust_files);
 
     builder.files(&[
@@ -177,6 +181,7 @@ fn main() {
             println!("cargo:rustc-link-lib=dylib=m");
 
             configure_hermetic_libcxx(&mut builder, &webrtc_include);
+            builder.file("src/system_cert_verifier.cpp");
 
             // In order to avoid any ABI mismatches we use the sysroot's headers.
             add_gio_headers(&mut builder);

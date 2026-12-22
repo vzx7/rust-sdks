@@ -8864,6 +8864,10 @@ dependencies = [
  "glob",
  "log",
  "pkg-config",
+ "rcgen",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "rustls-webpki",
  "webrtc-sys-build",
 ]
 
