@@ -33,13 +33,3 @@ macro_rules! observe {
     )*};
 }
 observe!(Room, Participant, TrackPublication, Track);
-
-/// The core `Participant` enum has no `is_local`, and the binding cannot match on an object.
-pub(crate) trait ParticipantView {
-    fn is_local(&self) -> bool;
-}
-impl ParticipantView for Participant {
-    fn is_local(&self) -> bool {
-        matches!(self, Self::Local(_))
-    }
-}

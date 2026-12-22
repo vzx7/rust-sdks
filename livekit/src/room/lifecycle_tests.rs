@@ -229,3 +229,80 @@ async fn reconnect_claim_respects_explicit_unpublish() {
     }
     room.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn speaker_deltas_publish_complete_ordered_membership() {
+    let (room, mut events) = test_room().await;
+    let mut peer = remote_info();
+    peer.tracks.clear();
+    room.inner.handle_participant_update(vec![peer.clone()]);
+    let local = room.local_participant().sid().to_string();
+    let speaker = |sid: &str, level: f32| proto::SpeakerInfo {
+        sid: sid.into(),
+        active: level != 0.0,
+        level,
+        ..Default::default()
+    };
+    for delta in [
+        vec![speaker(&peer.sid, 0.7)],
+        vec![speaker(&local, 0.2)],
+        vec![],
+        vec![speaker(&local, 0.0)],
+    ] {
+        room.inner.handle_speakers_changed(delta);
+    }
+    // A replacement with the same identity does not inherit the old speaker.
+    peer.sid = "PA_new".into();
+    room.inner.handle_participant_update(vec![peer]);
+    room.inner.handle_speakers_changed(vec![speaker("invalid", 0.5), speaker("PA_unknown", 1.0)]);
+    room.inner.handle_speakers_changed(vec![speaker(&local, f32::NAN), speaker("PA_new", 0.2)]);
+    assert_eq!(room.local_participant().audio_level(), 0.0);
+    let mut lists = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let RoomEvent::ActiveSpeakersChanged { speakers } = event {
+            lists.push(speakers.iter().map(|p| p.identity().to_string()).collect::<Vec<_>>());
+        }
+    }
+    assert_eq!(
+        lists,
+        [
+            vec!["remote"],
+            vec!["local", "remote"],
+            vec!["local", "remote"],
+            vec!["remote"],
+            vec![],
+            vec!["local", "remote"]
+        ]
+    );
+    room.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn equal_room_updates_are_quiet_but_sid_and_time_still_wake_readers() {
+    use futures_util::FutureExt;
+    let (room, mut events) = test_room().await;
+    let mut update =
+        proto::Room { sid: "RM_one".into(), metadata: "first".into(), ..Default::default() };
+    room.inner.handle_room_update(update.clone());
+    while events.try_recv().is_ok() {}
+    let mut changes = room.changes();
+    assert!(changes.next().await);
+    room.inner.handle_room_update(update.clone());
+    assert!(changes.next().now_or_never().is_none());
+    update.sid = "RM_two".into();
+    room.inner.handle_room_update(update.clone());
+    assert_eq!(changes.next().now_or_never(), Some(true));
+    update.creation_time_ms = 42;
+    room.inner.handle_room_update(update.clone());
+    assert_eq!(changes.next().now_or_never(), Some(true));
+    assert!(events.try_recv().is_err());
+    update.metadata = "second".into();
+    room.inner.handle_room_update(update);
+    assert!(
+        matches!(events.try_recv(), Ok(RoomEvent::RoomMetadataChanged { old_metadata, metadata }) if old_metadata == "first" && metadata == "second")
+    );
+    assert!(
+        matches!(events.try_recv(), Ok(RoomEvent::RoomUpdated { room }) if room.metadata == "second")
+    );
+    room.close().await.unwrap();
+}

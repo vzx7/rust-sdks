@@ -99,6 +99,11 @@ pub enum Participant {
 }
 
 impl Participant {
+    /// Whether this participant belongs to the local client.
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+
     enum_dispatch!(
         [Local, Remote];
         pub fn sid(self: &Self) -> ParticipantSid;
@@ -232,6 +237,22 @@ pub struct ParticipantTrackPermission {
     pub participant_identity: ParticipantIdentity,
     pub allow_all: bool,
     pub allowed_track_sids: Vec<TrackSid>,
+}
+
+/// Capture levels under the participant locks. Clone only the active handles.
+pub(super) fn active_speakers<'a>(
+    local: &LocalParticipant,
+    remotes: impl Iterator<Item = &'a RemoteParticipant>,
+) -> Vec<(f32, Participant)> {
+    let level = |inner: &ParticipantInner| {
+        let info = inner.info.read();
+        info.speaking.then_some(info.audio_level)
+    };
+    level(&local.inner)
+        .map(|l| (l, Participant::Local(local.clone())))
+        .into_iter()
+        .chain(remotes.filter_map(|p| Some((level(&p.inner)?, Participant::Remote(p.clone())))))
+        .collect()
 }
 
 pub(super) fn new_inner(
