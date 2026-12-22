@@ -91,18 +91,18 @@ impl TrackPublication {
         let info = self.observation_inner().info.read();
         PublicationValues {
             sid: info.sid.clone(),
-            name: info.name.clone(),
+            name: info.proto_info.name.clone(),
             kind: info.kind,
-            source: info.source,
-            simulcasted: info.simulcasted,
-            width: info.dimension.0,
-            height: info.dimension.1,
-            mime_type: info.mime_type.clone(),
+            source: info.proto_info.source().into(),
+            simulcasted: is_simulcasted(&info.proto_info),
+            width: info.proto_info.width,
+            height: info.proto_info.height,
+            mime_type: info.proto_info.mime_type.clone(),
             // Stored publication mute; effective local mute belongs to the live child track.
             muted: info.muted,
-            encryption_type: info.encryption_type,
-            audio_features: info.audio_features.clone(),
-            frame_metadata_features: info.frame_metadata_features.clone(),
+            encryption_type: info.proto_info.encryption().into(),
+            audio_features: info.proto_info.audio_features().collect(),
+            frame_metadata_features: info.proto_info.packet_trailer_features().collect(),
             desired: info.desired,
             allowed: info.allowed,
             publish_options: info.publish_options.clone(),
@@ -148,18 +148,10 @@ struct PublicationInfo {
     // A signal can precede WebRTC delivery. Consume it once, on attachment.
     pending_stream_state: Option<StreamState>,
     pub track: Option<Track>,
-    pub name: String,
     pub sid: TrackSid,
     pub kind: TrackKind,
-    pub source: TrackSource,
-    pub simulcasted: bool,
-    pub dimension: TrackDimension,
-    pub mime_type: String,
     pub muted: bool,
     pub proto_info: proto::TrackInfo,
-    pub encryption_type: EncryptionType,
-    pub audio_features: Vec<AudioTrackFeature>,
-    pub frame_metadata_features: Vec<PacketTrailerFeature>,
 }
 
 pub(crate) type MutedHandler = Box<dyn Fn(TrackPublication) + Send>;
@@ -196,26 +188,10 @@ pub(super) fn new_inner(
         allowed: None,
         publish_options: None,
         track,
-        simulcasted: is_simulcasted(&info),
-        proto_info: info.clone(),
-        source: info.source().into(),
         kind: info.r#type().try_into().unwrap(),
-        encryption_type: info.encryption().into(),
-        name: info.clone().name,
         sid: info.sid.clone().try_into().unwrap(),
-        dimension: TrackDimension(info.width, info.height),
-        mime_type: info.mime_type.clone(),
         muted: info.muted,
-        audio_features: info
-            .audio_features()
-            .into_iter()
-            .map(|item| item.try_into().unwrap())
-            .collect(),
-        frame_metadata_features: info
-            .packet_trailer_features
-            .iter()
-            .filter_map(|v| PacketTrailerFeature::try_from(*v).ok())
-            .collect(),
+        proto_info: info,
     };
 
     Arc::new(TrackPublicationInner { info: Observed::new(info), events: Default::default() })
@@ -230,27 +206,17 @@ pub(super) fn update_info(
     if inner.info.is_terminal() {
         return None;
     }
-    // Remote mute transitions must use the value replaced by this same write.
-    // Local mute is owned by the local track, with the original publication fallback.
     let previous_muted = info.muted;
+    if info.proto_info == new_info && info.sid.as_str() == new_info.sid {
+        return Some(previous_muted);
+    }
+    // A local publication keeps its initial fallback when the child track detaches.
     if publication.is_remote() {
         info.muted = new_info.muted;
     }
     info.kind = TrackKind::try_from(new_info.r#type()).unwrap();
-    info.source = TrackSource::from(new_info.source());
-    info.encryption_type = new_info.encryption().into();
-    info.proto_info = new_info.clone();
-    info.name = new_info.name.clone();
     info.sid = new_info.sid.clone().try_into().unwrap();
-    info.dimension = TrackDimension(new_info.width, new_info.height);
-    info.mime_type = new_info.mime_type.clone();
-    info.simulcasted = is_simulcasted(&new_info);
-    info.audio_features = new_info.audio_features().collect();
-    info.frame_metadata_features = new_info
-        .packet_trailer_features
-        .iter()
-        .filter_map(|v| PacketTrailerFeature::try_from(*v).ok())
-        .collect();
+    info.proto_info = new_info;
     Some(previous_muted)
 }
 
@@ -261,6 +227,9 @@ pub(super) fn set_track(
 ) {
     let mut info = inner.info.write();
     if inner.info.is_terminal() {
+        return;
+    }
+    if info.track.is_none() && track.is_none() {
         return;
     }
     let previous = info.track.clone();
@@ -426,6 +395,9 @@ mod observation_tests {
             ..Default::default()
         });
         assert!(changes.next().await);
+        remote.update_info(remote.proto_info());
+        remote.set_subscribed(false);
+        assert!(futures_util::FutureExt::now_or_never(changes.next()).is_none());
         let changed = publication.values();
         assert_eq!(changed.name, "after");
         assert_eq!((changed.width, changed.height), (640, 480));

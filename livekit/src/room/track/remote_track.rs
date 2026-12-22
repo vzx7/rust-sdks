@@ -56,8 +56,9 @@ pub(super) async fn get_stats(inner: &Arc<TrackInner>) -> RoomResult<Vec<RtcStat
 }
 
 pub(super) fn update_info(inner: &Arc<TrackInner>, track: &Track, new_info: proto::TrackInfo) {
-    super::update_info(inner, track, new_info.clone());
-    super::set_muted(inner, track, new_info.muted);
+    let muted = new_info.muted;
+    super::update_info(inner, track, new_info);
+    super::set_muted(inner, track, muted);
 }
 
 impl From<RemoteTrack> for Track {

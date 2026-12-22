@@ -280,10 +280,9 @@ pub(super) fn update_info(inner: &Arc<TrackInner>, _track: &Track, new_info: pro
     }
     info.kind = TrackKind::try_from(new_info.r#type()).unwrap();
     info.source = TrackSource::from(new_info.source());
-    info.name = new_info.name.clone();
-    info.sid = new_info.sid.clone().try_into().unwrap();
-    info.audio_features =
-        new_info.audio_features().into_iter().map(|item| item.try_into().unwrap()).collect();
+    info.audio_features = new_info.audio_features().collect();
+    info.name = new_info.name;
+    info.sid = new_info.sid.try_into().unwrap();
 }
 
 /// Immutable core track values; native media state is deliberately queried separately.
