@@ -22,10 +22,6 @@ use crate::{e2ee::EncryptionType, options::FecProtection, prelude::*, track::Vid
 
 type SubscribedHandler = Box<dyn Fn(RemoteTrackPublication, RemoteTrack) + Send>;
 type UnsubscribedHandler = Box<dyn Fn(RemoteTrackPublication, RemoteTrack) + Send>;
-type SubscriptionStatusChangedHandler =
-    Box<dyn Fn(RemoteTrackPublication, SubscriptionStatus, SubscriptionStatus) + Send>; // old_status, new_status
-type PermissionStatusChangedHandler =
-    Box<dyn Fn(RemoteTrackPublication, PermissionStatus, PermissionStatus) + Send>; // old_status, new_status
 type SubscriptionUpdateNeededHandler = Box<dyn Fn(RemoteTrackPublication, bool) + Send>;
 type EnabledStatusChangedHandler = Box<dyn Fn(RemoteTrackPublication, bool) + Send>;
 type VideoDimensionsChangedHandler = Box<dyn Fn(RemoteTrackPublication, TrackDimension) + Send>;
@@ -36,8 +32,6 @@ type FecProtectionChangedHandler = Box<dyn Fn(RemoteTrackPublication, FecProtect
 struct RemoteEvents {
     subscribed: Mutex<Option<SubscribedHandler>>,
     unsubscribed: Mutex<Option<UnsubscribedHandler>>,
-    subscription_status_changed: Mutex<Option<SubscriptionStatusChangedHandler>>,
-    permission_status_changed: Mutex<Option<PermissionStatusChangedHandler>>,
     subscription_update_needed: Mutex<Option<SubscriptionUpdateNeededHandler>>,
     enabled_status_changed: Mutex<Option<EnabledStatusChangedHandler>>,
     video_dimensions_changed: Mutex<Option<VideoDimensionsChangedHandler>>,
@@ -117,9 +111,6 @@ impl RemoteTrackPublication {
     /// the track is being unsubscribed.
     /// We register the mute events from the track here so we can forward them.
     pub(crate) fn set_track(&self, track: Option<RemoteTrack>) {
-        let old_subscription_state = self.subscription_status();
-        let old_permission_state = self.permission_status();
-
         let prev_track = self.track();
 
         if let Some(prev_track) = prev_track {
@@ -145,37 +136,6 @@ impl RemoteTrackPublication {
                 self.emit_fec_protection_changed(protection);
             }
         }
-
-        self.emit_subscription_update(old_subscription_state);
-        self.emit_permission_update(old_permission_state);
-    }
-
-    pub(crate) fn emit_subscription_update(&self, old_subscription_state: SubscriptionStatus) {
-        if old_subscription_state != self.subscription_status() {
-            if let Some(subscription_status_changed) =
-                self.remote.events.subscription_status_changed.lock().as_ref()
-            {
-                subscription_status_changed(
-                    self.clone(),
-                    old_subscription_state,
-                    self.subscription_status(),
-                );
-            }
-        }
-    }
-
-    pub(crate) fn emit_permission_update(&self, old_permission_state: PermissionStatus) {
-        if old_permission_state != self.permission_status() {
-            if let Some(subscription_permission_changed) =
-                self.remote.events.permission_status_changed.lock().as_ref()
-            {
-                subscription_permission_changed(
-                    self.clone(),
-                    old_permission_state,
-                    self.permission_status(),
-                );
-            }
-        }
     }
 
     #[allow(dead_code)]
@@ -184,18 +144,17 @@ impl RemoteTrackPublication {
     }
 
     pub(crate) fn update_info(&self, new_info: proto::TrackInfo) {
-        let Some(muted) = super::update_info(
-            &self.inner,
-            &TrackPublication::Remote(self.clone()),
-            new_info.clone(),
-        ) else {
+        let muted = new_info.muted;
+        let Some(previous) =
+            super::update_info(&self.inner, &TrackPublication::Remote(self.clone()), new_info)
+        else {
             return;
         };
 
         // For remote tracks, the publication need to manually fire the muted/unmuted events
         // (they are not being fired for the tracks)
-        if muted != new_info.muted {
-            if new_info.muted {
+        if previous != muted {
+            if muted {
                 if let Some(on_mute) = self.inner.events.muted.lock().as_ref() {
                     on_mute(TrackPublication::Remote(self.clone()));
                 }
@@ -225,20 +184,6 @@ impl RemoteTrackPublication {
         f: impl Fn(RemoteTrackPublication, RemoteTrack) + Send + 'static,
     ) {
         *self.remote.events.unsubscribed.lock() = Some(Box::new(f));
-    }
-
-    pub(crate) fn on_subscription_status_changed(
-        &self,
-        f: impl Fn(RemoteTrackPublication, SubscriptionStatus, SubscriptionStatus) + Send + 'static,
-    ) {
-        *self.remote.events.subscription_status_changed.lock() = Some(Box::new(f));
-    }
-
-    pub(crate) fn on_permission_status_changed(
-        &self,
-        f: impl Fn(RemoteTrackPublication, PermissionStatus, PermissionStatus) + Send + 'static,
-    ) {
-        *self.remote.events.permission_status_changed.lock() = Some(Box::new(f));
     }
 
     pub(crate) fn on_subscription_update_needed(
@@ -277,17 +222,15 @@ impl RemoteTrackPublication {
     }
 
     pub fn set_subscribed(&self, subscribed: bool) {
-        let old_subscription_state = self.subscription_status();
-        let old_permission_state = self.permission_status();
-
         {
             let mut info = self.inner.info.write();
             if self.inner.info.is_terminal() {
                 return;
             }
-            info.desired = Some(subscribed);
-
-            if subscribed {
+            if info.desired != Some(subscribed) {
+                info.desired = Some(subscribed);
+            }
+            if subscribed && info.allowed != Some(true) {
                 info.allowed = Some(true);
             }
         }
@@ -303,9 +246,6 @@ impl RemoteTrackPublication {
         {
             subscription_update_needed(self.clone(), subscribed);
         }
-
-        self.emit_subscription_update(old_subscription_state);
-        self.emit_permission_update(old_permission_state);
     }
 
     /// For tracks that support simulcasting, adjust subscribed quality.
@@ -396,12 +336,16 @@ impl RemoteTrackPublication {
         }
         if self.is_subscribed() {
             self.remote.info.write().video_quality = None;
-            if dimension != self.dimension() {
+            {
+                let mut info = self.inner.info.write();
+                if self.inner.info.is_terminal() {
+                    return;
+                }
                 let TrackDimension(width, height) = dimension;
-                let mut new_info = self.proto_info();
-                new_info.width = width;
-                new_info.height = height;
-                self.update_info(new_info);
+                if (info.proto_info.width, info.proto_info.height) != (width, height) {
+                    info.proto_info.width = width;
+                    info.proto_info.height = height;
+                }
             }
             // Request to send an update to the SFU
             if let Some(video_dimensions_changed) =
@@ -452,7 +396,7 @@ impl RemoteTrackPublication {
     }
 
     pub fn name(&self) -> String {
-        self.inner.info.read().name.clone()
+        self.inner.info.read().proto_info.name.clone()
     }
 
     pub fn kind(&self) -> TrackKind {
@@ -460,15 +404,16 @@ impl RemoteTrackPublication {
     }
 
     pub fn source(&self) -> TrackSource {
-        self.inner.info.read().source
+        self.inner.info.read().proto_info.source().into()
     }
 
     pub fn simulcasted(&self) -> bool {
-        self.inner.info.read().simulcasted
+        super::is_simulcasted(&self.inner.info.read().proto_info)
     }
 
     pub fn dimension(&self) -> TrackDimension {
-        self.inner.info.read().dimension
+        let info = self.inner.info.read();
+        TrackDimension(info.proto_info.width, info.proto_info.height)
     }
 
     pub fn track(&self) -> Option<RemoteTrack> {
@@ -476,7 +421,7 @@ impl RemoteTrackPublication {
     }
 
     pub fn mime_type(&self) -> String {
-        self.inner.info.read().mime_type.clone()
+        self.inner.info.read().proto_info.mime_type.clone()
     }
 
     pub fn is_muted(&self) -> bool {
@@ -488,15 +433,15 @@ impl RemoteTrackPublication {
     }
 
     pub fn encryption_type(&self) -> EncryptionType {
-        self.inner.info.read().encryption_type
+        self.inner.info.read().proto_info.encryption().into()
     }
 
     pub fn audio_features(&self) -> Vec<AudioTrackFeature> {
-        self.inner.info.read().audio_features.clone()
+        self.inner.info.read().proto_info.audio_features().collect()
     }
 
     pub fn frame_metadata_features(&self) -> Vec<PacketTrailerFeature> {
-        self.inner.info.read().frame_metadata_features.clone()
+        self.inner.info.read().proto_info.packet_trailer_features().collect()
     }
 }
 

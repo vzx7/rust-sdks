@@ -122,7 +122,7 @@ impl LocalTrackPublication {
     }
 
     pub fn name(&self) -> String {
-        self.inner.info.read().name.clone()
+        self.inner.info.read().proto_info.name.clone()
     }
 
     pub fn kind(&self) -> TrackKind {
@@ -130,15 +130,16 @@ impl LocalTrackPublication {
     }
 
     pub fn source(&self) -> TrackSource {
-        self.inner.info.read().source
+        self.inner.info.read().proto_info.source().into()
     }
 
     pub fn simulcasted(&self) -> bool {
-        self.inner.info.read().simulcasted
+        super::is_simulcasted(&self.inner.info.read().proto_info)
     }
 
     pub fn dimension(&self) -> TrackDimension {
-        self.inner.info.read().dimension
+        let info = self.inner.info.read();
+        TrackDimension(info.proto_info.width, info.proto_info.height)
     }
 
     pub fn track(&self) -> Option<LocalTrack> {
@@ -146,7 +147,7 @@ impl LocalTrackPublication {
     }
 
     pub fn mime_type(&self) -> String {
-        self.inner.info.read().mime_type.clone()
+        self.inner.info.read().proto_info.mime_type.clone()
     }
 
     pub fn is_muted(&self) -> bool {
@@ -162,14 +163,14 @@ impl LocalTrackPublication {
     }
 
     pub fn encryption_type(&self) -> EncryptionType {
-        self.inner.info.read().encryption_type
+        self.inner.info.read().proto_info.encryption().into()
     }
 
     pub fn audio_features(&self) -> Vec<AudioTrackFeature> {
-        self.inner.info.read().audio_features.clone()
+        self.inner.info.read().proto_info.audio_features().collect()
     }
 
     pub fn frame_metadata_features(&self) -> Vec<PacketTrailerFeature> {
-        self.inner.info.read().frame_metadata_features.clone()
+        self.inner.info.read().proto_info.packet_trailer_features().collect()
     }
 }
