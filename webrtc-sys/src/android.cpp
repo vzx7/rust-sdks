@@ -24,11 +24,13 @@
 
 #include "api/video_codecs/video_decoder_factory.h"
 #include "rtc_base/logging.h"
+#include "rtc_base/platform_certificate_verifier.h"
 #include "sdk/android/native_api/base/init.h"
 #include "sdk/android/native_api/codecs/wrapper.h"
 #include "sdk/android/native_api/jni/class_loader.h"
 #include "sdk/android/native_api/jni/scoped_java_ref.h"
 #include "sdk/android/src/jni/jni_helpers.h"
+#include "sdk/android/src/jni/pc/platform_certificate_verifier.h"
 
 // When compiling the examples app on Android, the linker complains that
 // `stdout` and `stderr` symbols cannot be found. The previous workaround
@@ -60,6 +62,10 @@ void init_android(JavaVM* jvm) {
     return;
   }
   webrtc::InitAndroid(jvm);
+  // libwebrtc registers its X509TrustManager verifier from its own
+  // JNI_OnLoad, which never runs when the Rust application owns the library.
+  webrtc::SetPlatformCertificateVerifierFactory(
+      &webrtc::jni::CreateAndroidCertificateVerifier);
   RTC_LOG(LS_INFO) << "livekit_ffi::init_android() - webrtc::InitAndroid() completed";
 }
 
